@@ -264,7 +264,14 @@ def review_evidence(store, start, end):
                     "SELECT * FROM v2_trade_events WHERE trade_id=? ORDER BY at LIMIT 300", (r["id"],)
                 )
             ]
-            d.update(account=alias, kind=r["kind"], opened=r["opened"], closed=r["closed"], events=events)
+            d.update(
+                trade_id=r["id"],
+                account=alias,
+                kind=r["kind"],
+                opened=r["opened"],
+                closed=r["closed"],
+                events=events,
+            )
             d.pop("bars", None)
             observed = d.get("signal", {}).get("indicators") or {}
             directions = {s.get("trend") for s in observed.values() if s.get("trend")}

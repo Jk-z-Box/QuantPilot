@@ -1,5 +1,11 @@
 # Validation / 驗證紀錄
 
+## 0.16.0
+
+- Python 3.12 local suite: 595 tests passed; Ruff, JavaScript syntax and installer shell syntax passed. Tests cover chronological separation and boundary overlaps, candidate selection followed by a separate final validation, stale configuration, atomic archive and observation status, incomplete data, unsupported changes and same-candle stop-first ordering.
+- Read-only server diagnostic on existing records found 52 generation, 16 selection and 16 final records, with four overlapping boundary records excluded. Public exchange K-lines were fetched for a sample; a 12-trade trial correctly reported missing/ambiguous paths and rejected the candidate. The result is a diagnostic, not a profit claim.
+- The official Codex connection accepted the new strategy-review JSON schema with synthetic data; no account changes or orders were made during the connectivity check. Browser automation was unavailable in this environment; production checks must verify the served controls and authenticated APIs separately.
+
 ## 0.15.1
 
 - **586 tests passed**, with no failures/skips; Ruff and syntax checks passed. This includes the full 0.15.0 regression suite.

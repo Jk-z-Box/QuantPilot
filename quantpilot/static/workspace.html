@@ -77,7 +77,7 @@
         </nav>
         <div class="sidebar-bottom">
           <button id="logout" class="text-button">退出登录</button
-          ><small>QUANTPILOT 0.15</small>
+          ><small>QUANTPILOT 0.16</small>
         </div>
       </aside>
       <div class="main">
@@ -964,6 +964,10 @@
                     />低于合格线时允许自动优化</label
                   >
                   <div class="form-grid">
+                    <label>验证集最少可回放交易数<input type="number" name="validation_min_trades" min="5" max="10" step="1" required /></label>
+                    <label>验证集最低覆盖率 / %<input type="number" name="validation_coverage_pct" min="50" max="100" step="1" required /></label>
+                    <label>最低收益改善 / 百分点<input type="number" name="validation_min_improvement_pct" min="0" max="100" step="0.01" required /></label>
+                    <label>允许回撤增加 / 百分点<input type="number" name="validation_max_drawdown_increase_pct" min="0" max="100" step="0.01" required /></label>
                     <label
                       >逻辑合格分数 / 100<input
                         type="number"
@@ -1009,7 +1013,7 @@
                   </div>
                   <p class="fine">
                     AI
-                    可调整所有策略参数及开关。通过参数检查后立即备份并生效；账户可开启“策略更新后立即重评持仓”。复盘使用匿名交易全过程、资金风险和当时市场依据；数据缺失明确标注，收益回测不会被伪造。
+                    按时间划分生成集、筛选集与最终样本外验证集；通过参数、覆盖率及历史路径模拟检查后立即备份并生效。模拟只覆盖历史已成交入场的固定止损与止盈，忽略动态加减仓、资金费及未成交机会，不代表实际收益；不支持的调整不会自动应用。账户可开启“策略更新后立即重评持仓”。
                   </p>
                   <button class="primary">保存复盘设置</button>
                 </form>
@@ -1023,6 +1027,7 @@
                     平均亏损。没有亏损样本时显示“—”，不会记作无限盈利。
                   </p>
                 </div>
+                <div id="logicObservation" class="notice-box" hidden></div>
               </article>
             </div>
             <article class="card management-card">

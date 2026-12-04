@@ -64,12 +64,21 @@ const actions = {
   evidence_missing: "交易证据不足",
   unchanged_proposal: "参数无变化",
   invalid_proposal: "方案校验未通过",
+  validation_failed: "样本外验证未通过",
 };
 function scoreText(v) {
   return v === null || v === undefined ? "待评分" : v + " / 100";
 }
 function metricCells(m) {
   return `<td class="number">${fmt(m.net_pnl)}</td><td class="number">${fmt(m.profit_factor)}</td><td class="number">${fmt(m.payoff_ratio)}</td><td class="number">${m.trades}</td>`;
+}
+function candidateDetails(r) {
+  if (!r.candidates?.length) return "";
+  return `<details><summary>查看候选与验证 · ${r.candidates.length} 项</summary>${r.candidates.map((c, i) => {
+    const v = c.validation, h = v.groups.holdout, tr = v.groups.train;
+    const final = c.final_validation, f = final?.groups.holdout;
+    return `<div class="notice-box"><b>候选 ${i + 1} · 筛选${v.passed ? "通过" : "未通过"}${final ? ` · 最终验证${final.passed ? "通过" : "未通过"}` : ""}</b><p>${esc(c.hypothesis)}</p>${c.limitation ? `<p>${esc(c.limitation)}</p>` : ""}<p class="fine">生成集 ${tr.samples}/${v.selected.train}；筛选集 ${h.samples}/${v.selected.holdout}；候选有效入场 ${h.candidate_entries}。筛选集等名义模拟净变化：${fmt(h.before.net_return_pct)}% → ${fmt(h.after.net_return_pct)}%；模拟回撤：${fmt(h.before.max_drawdown_pct)}% → ${fmt(h.after.max_drawdown_pct)}%。</p>${final ? `<p class="fine">最终验证 ${f.samples}/${final.selected.holdout}；候选有效入场 ${f.candidate_entries}。模拟净变化 ${fmt(f.before.net_return_pct)}% → ${fmt(f.after.net_return_pct)}%；模拟回撤 ${fmt(f.before.max_drawdown_pct)}% → ${fmt(f.after.max_drawdown_pct)}%。</p>${Object.keys(final.reasons).length ? `<p>最终验证未通过：${esc(Object.keys(final.reasons).join('；'))}</p>` : ""}` : ""}<p class="fine">${esc(v.assumptions)}</p>${Object.keys(v.reasons).length ? `<p>筛选未通过：${esc(Object.keys(v.reasons).join('；'))}</p>` : ""}${Object.keys(v.missing).length ? `<p class="fine">无法回放：${esc(Object.entries(v.missing).map(([k,n]) => `${k} ${n} 笔`).join('；'))}</p>` : ""}<details><summary>查看候选参数变化</summary><pre class="logic-diff">${esc(JSON.stringify(c.changes, null, 2))}</pre></details></div>`;
+  }).join("")}</details>`;
 }
 function fillForm(form, values) {
   Object.entries(values).forEach(([key, value]) => {
@@ -94,6 +103,10 @@ function reviewValues() {
         "cooldown_hours",
         "minimum_trades",
         "lookback_days",
+        "validation_min_trades",
+        "validation_coverage_pct",
+        "validation_min_improvement_pct",
+        "validation_max_drawdown_increase_pct",
       ].map((k) => [k, Number(f.elements.namedItem(k).value)]),
     ),
   };
@@ -179,6 +192,9 @@ async function loadManagement(force = false) {
           )
           .join("")}</div></details>`;
       if (!reviewDirty) fillForm($("logicReviewForm"), fresh.settings);
+      const observation = fresh.observation;
+      $("logicObservation").hidden = !observation;
+      $("logicObservation").innerHTML = observation ? `<b>当前 AI 版本实际观察</b><p>已完成 ${observation.current.trades} / ${observation.target_trades} 笔；${observation.complete ? "已达到复盘样本数" : "继续积累样本"}。</p><p class="fine">优化前：${observation.baseline.trades} 笔，净盈亏 ${fmt(observation.baseline.net_pnl)}；当前版本：${observation.current.trades} 笔，净盈亏 ${fmt(observation.current.net_pnl)}。不同时段与样本不可直接视为因果比较。</p>` : "";
       if (!archiveDirty)
         $("archiveForm").max_backups.value = fresh.settings.max_backups;
       $("logicReviews").innerHTML = fresh.reviews.length
@@ -188,7 +204,7 @@ async function loadManagement(force = false) {
             .reverse()
             .map(
               (r) =>
-                `<tr><td>${time(r.at)}<small>${esc(r.version.slice(0, 8))}</small></td><td>${scoreText(r.score)}<small>合格线 ${r.passing_score}</small></td><td><span class="badge">${esc(actions[r.action] || r.action)}</span></td>${metricCells(r.metrics)}<td class="review-summary">${esc(r.summary)}${r.proposal_reason ? `<p>${esc(r.proposal_reason)}</p>` : ""}${r.validation ? `<p class="fine">${esc(r.validation)}</p>` : ""}${r.comparison ? `<p class="fine">历史入场规则复算 ${r.comparison.samples} 笔，决策变化 ${r.comparison.changed_decisions} 笔；不是收益回测。</p>` : ""}${r.changes ? `<details><summary>查看修改前后 · ${Object.keys(r.changes).length} 项</summary><pre class="logic-diff">${esc(JSON.stringify(r.changes, null, 2))}</pre></details>` : ""}${r.weaknesses?.length ? `<ul>${r.weaknesses.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</td></tr>`,
+                `<tr><td>${time(r.at)}<small>${esc(r.version.slice(0, 8))}</small></td><td>${scoreText(r.score)}<small>合格线 ${r.passing_score}</small></td><td><span class="badge">${esc(actions[r.action] || r.action)}</span></td>${metricCells(r.metrics)}<td class="review-summary">${esc(r.summary)}${r.evidence_sampling ? `<p class="fine">生成集证据 ${r.evidence_sampling.total} 笔 · 标记完整 ${r.evidence_sampling.complete_available} 笔 · 实际发送 ${r.evidence_sampling.included} 笔 · 省略 ${r.evidence_sampling.omitted} 笔</p>` : `<p class="fine">旧记录未保存实际发送数量</p>`}${r.split ? `<p class="fine">生成集 ${r.split.train} 笔 · 筛选集 ${r.split.selection} 笔 · 最终验证 ${r.split.holdout} 笔 · 重叠或缺失 ${r.split.overlap_or_missing} 笔 · 其他版本或条件 ${r.split.other_version_or_policy} 笔</p>` : ""}${candidateDetails(r)}${r.proposal_reason ? `<p>${esc(r.proposal_reason)}</p>` : ""}${r.validation ? `<p class="fine">${esc(r.validation)}</p>` : ""}${r.comparison ? `<p class="fine">历史入场规则复算 ${r.comparison.samples} 笔，决策变化 ${r.comparison.changed_decisions} 笔；不是收益回测。</p>` : ""}${r.changes ? `<details><summary>查看修改前后 · ${Object.keys(r.changes).length} 项</summary><pre class="logic-diff">${esc(JSON.stringify(r.changes, null, 2))}</pre></details>` : ""}${r.weaknesses?.length ? `<ul>${r.weaknesses.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</td></tr>`,
             )
             .join("")}</tbody></table>`
         : '<div class="management-empty">还没有复盘记录。连接 AI 后可立即复盘，或开启定期复盘。</div>';

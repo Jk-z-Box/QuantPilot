@@ -232,7 +232,7 @@ def test_review_insufficient_never_calls_ai(monkeypatch, workspace, reason):
     assert not calls
 
 
-@pytest.mark.parametrize("score,expected", [(75, "passing"), (74, "optimized")])
+@pytest.mark.parametrize("score,expected", [(75, "passing"), (74, "validation_failed")])
 def test_threshold_pass_keeps_fail_optimizes(monkeypatch, workspace, score, expected):
     add_history(workspace)
     old = workspace.logic.current()
@@ -241,7 +241,7 @@ def test_threshold_pass_keeps_fail_optimizes(monkeypatch, workspace, score, expe
     result = workspace.logic.review()
     assert result["action"] == expected and len(calls) == 1
     assert "test-key" not in json.dumps(calls)
-    if expected == "passing":
+    if expected in ("passing", "validation_failed"):
         assert workspace.logic.current() == old
     else:
         state = workspace.logic.state()
@@ -260,16 +260,97 @@ def test_passing_does_not_disable_future_reviews(monkeypatch, workspace):
     assert workspace.logic.review()["action"] == "passing"
     assert workspace.logic.state()["settings"]["enabled"]
     mock_review(monkeypatch, workspace, 50, {**current["parameters"], "ema_fast": 22})
-    assert workspace.logic.review()["action"] == "optimized"
+    assert workspace.logic.review()["action"] == "validation_failed"
+
+
+def test_only_final_validated_candidate_applies_with_backup(monkeypatch, workspace):
+    from quantpilot.v2 import backtest
+
+    add_history(workspace)
+    workspace.logic.settings({**ReviewSettings().model_dump(), "auto_optimize": True})
+    old = workspace.logic.current()
+    mock_review(monkeypatch, workspace, 50, {**old["parameters"], "ema_fast": 22})
+    calls = []
+
+    def validated(*args, **kwargs):
+        calls.append(True)
+        return {"passed": True, "groups": {"holdout": {"after": {"net_return_pct": 1}}}}
+
+    monkeypatch.setattr(backtest, "assess", validated)
+    result = workspace.logic.review()
+    assert len(calls) == 2 and result["action"] == "optimized"
+    assert workspace.logic.current()["parameters"]["ema_fast"] == 22
+    assert workspace.logic.state()["archives"][-1]["version"] == old
+    observation = workspace.logic.state()["observation"]
+    assert observation["baseline"]["trades"] == 20 and observation["current"]["trades"] == 0
+    assert observation["target_trades"] == 20 and not observation["complete"]
+
+
+def test_failed_final_validation_retains_strategy(monkeypatch, workspace):
+    from quantpilot.v2 import backtest
+
+    add_history(workspace)
+    workspace.logic.settings({**ReviewSettings().model_dump(), "auto_optimize": True})
+    old = workspace.logic.current()
+    mock_review(monkeypatch, workspace, 50, {**old["parameters"], "ema_fast": 22})
+    passes = iter([True, False])
+    monkeypatch.setattr(
+        backtest,
+        "assess",
+        lambda *a, **k: {"passed": next(passes), "groups": {"holdout": {"after": {"net_return_pct": 1}}}},
+    )
+    result = workspace.logic.review()
+    assert result["action"] == "validation_failed"
+    assert workspace.logic.current() == old
+    assert result["candidates"][0]["final_validation"]["passed"] is False
+
+
+def test_only_selection_winner_uses_final_sample(monkeypatch, workspace):
+    from quantpilot.v2 import ai_client, backtest
+
+    add_history(workspace)
+    workspace.logic.settings({**ReviewSettings().model_dump(), "auto_optimize": True})
+    old = workspace.logic.current()
+    mock_review(monkeypatch, workspace, 50)
+    answer = {
+        "score": 50,
+        "summary": "评分偏低",
+        "weaknesses": [],
+        "proposal": None,
+        "proposal_reason": "验证假设",
+        "candidates": [
+            {"parameters": {**old["parameters"], "ema_fast": n}, "hypothesis": str(n), "limitation": ""}
+            for n in (21, 22, 23)
+        ],
+    }
+    monkeypatch.setattr(
+        ai_client,
+        "response",
+        lambda *a, **k: {
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(answer)}]}],
+        },
+    )
+    calls = []
+
+    def assess(store, market, params, current, train, holdout, **kwargs):
+        calls.append(params["ema_fast"])
+        return {"passed": True, "groups": {"holdout": {"after": {"net_return_pct": params["ema_fast"]}}}}
+
+    monkeypatch.setattr(backtest, "assess", assess)
+    result = workspace.logic.review()
+    assert calls == [21, 22, 23, 23]
+    assert result["action"] == "optimized" and workspace.logic.current()["parameters"]["ema_fast"] == 23
+    assert [bool(c.get("final_validation")) for c in result["candidates"]] == [False, False, True]
 
 
 @pytest.mark.parametrize(
     "scenario,expected",
     [
-        ("broad_change", "optimized"),
+        ("broad_change", "validation_failed"),
         ("none", "evidence_missing"),
         ("cooldown", "cooldown"),
-        ("external", "optimized"),
+        ("external", "validation_failed"),
         ("off", "below"),
     ],
 )
@@ -517,34 +598,92 @@ def test_transaction_record_is_anonymous_in_ai_payload(monkeypatch, workspace):
     calls = mock_review(monkeypatch, workspace)
     workspace.logic.review()
     data = json.loads(calls[0]["input"])
-    assert data["recent_closed_trades"][0]["exit_reason"] == "stop_loss"
+    assert data["recent_closed_trades"] == []  # no held-out records sent to the model
     assert "paper-default" not in calls[0]["input"]
+
+
+def test_review_stratifies_and_reports_actual_sent_evidence(monkeypatch, workspace):
+    from quantpilot.v2 import journal
+
+    add_history(workspace)
+    records = []
+    current = workspace.logic.current()["id"]
+    for n in range(30):
+        records.append(
+            {
+                "schema": 1,
+                "missing": [],
+                "versions": [current],
+                "opened": 100 + n * 100,
+                "closed": 101 + n * 100,
+                "entry_regime": "trend_short",
+                "signal": {
+                    "symbol": "SOL" if n == 1 else "BTC",
+                    "direction": "short",
+                    "profile": "balanced",
+                    "min_score": 80,
+                    "score": 70,
+                    "indicators": {"1h": {"rsi": 40}},
+                    "evidence": [],
+                },
+                "outcome": {"trade_net_pnl": -1 if n == 29 else 1},
+                "events": [{"action": "open", "detail": {"reason": "entry", "unnecessary": "x" * 50000}}],
+                "account_before": {"positions": "x" * 50000},
+            }
+        )
+    monkeypatch.setattr(
+        journal,
+        "review_evidence",
+        lambda *a: {
+            "closed_trade_evidence": records,
+            "rejected_opportunities": [],
+            "groups": [],
+            "equity_curves": [],
+            "limitations": [],
+        },
+    )
+    calls = mock_review(monkeypatch, workspace)
+    result = workspace.logic.review()
+    data = json.loads(calls[0]["input"])
+    sent = data["trade_evidence"]["closed_trade_evidence"]
+    assert len(sent) == 18
+    assert result["evidence_records"] == len(sent)
+    assert result["evidence_sampling"] == {
+        "total": 18,
+        "included": 18,
+        "omitted": 0,
+        "complete_available": 18,
+    }
+    assert {r["signal"]["symbol"] for r in sent[:3]} == {"BTC", "SOL"}
+    assert all("unnecessary" not in json.dumps(r) and "account_before" not in r for r in sent)
 
 
 def test_large_review_bounds_all_sections_without_discarding_trade_evidence(monkeypatch, workspace):
     from quantpilot.codex_broker import MAX_BODY
-    from quantpilot.v2 import journal
+    from quantpilot.v2.logic import bounded_review_payload
 
-    add_history(workspace)
     evidence = {
-        "closed_trade_evidence": [{"schema": 1, "missing": [], "events": [], "marker": "kept"}],
+        "closed_trade_evidence": [{"schema": 1, "missing": [], "events": [], "signal": {"symbol": "BTC"}}],
         "rejected_opportunities": [{"detail": '失败报价\\"' * 500} for _ in range(50)],
         "groups": [],
         "equity_curves": [],
         "limitations": ["Not cash-flow-adjusted"],
     }
     original = json.dumps(evidence)
-    monkeypatch.setattr(journal, "review_evidence", lambda *args: json.loads(original))
-    workspace.opportunities = {
-        str(n): {"symbol": f"ASSET{n}", "evidence": [{"summary": "行情背景" * 1200}], "indicators": {}}
-        for n in range(20)
+    payload = {
+        "input": json.dumps(
+            {
+                "trade_evidence": evidence,
+                "market_context": [{"summary": "行情背景" * 1200} for _ in range(20)],
+                "recent_closed_trades": [],
+            }
+        )
     }
-    calls = mock_review(monkeypatch, workspace)
-    workspace.logic.review()
-    wire = httpx.Request("POST", "http://localhost/response", json=calls[0]).content
+    result = bounded_review_payload(payload)
+    wire = httpx.Request("POST", "http://localhost/response", json=result).content
     assert len(wire) <= 240000 < MAX_BODY
-    data = json.loads(calls[0]["input"])
-    assert data["trade_evidence"]["closed_trade_evidence"][0]["marker"] == "kept"
+    data = json.loads(result["input"])
+    assert data["trade_evidence"]["closed_trade_evidence"][0]["signal"]["symbol"] == "BTC"
     assert data["trade_evidence"]["limitations"] == evidence["limitations"]
     for key in ("rejected_opportunities", "market_context"):
         sample = data["sampling"]["collections"][key]
