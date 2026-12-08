@@ -6,12 +6,33 @@ import json
 import math
 from collections import Counter
 
+from . import entry_replay
 from .contracts import settlement
 from .rules import FLAGS, NUMERIC
 from .signals import evaluate
 
 FRAME_MS = 300_000
 FEE = 0.0007  # per side, includes estimated fee and slippage
+
+
+REPLAYABLE = (
+    {k for k, value in NUMERIC.items() if value[3] in ("指标", "权重与周期")}
+    | {k for k, value in FLAGS.items() if value[0] in ("指标", "权重与周期")}
+    | {
+        "entry_enabled",
+        "atr_stop",
+        "atr_stop_enabled",
+        "fixed_stop_pct",
+        "fixed_stop_enabled",
+        "stop_floor_pct",
+        "target_1",
+        "target_2",
+        "target_1_ratio",
+        "target_1_enabled",
+        "target_2_enabled",
+        "min_rr_override",
+    }
+)
 
 
 def split_history(trades):
@@ -125,31 +146,13 @@ def assess(
     """Replay known filled entries only. Missing/rejected opportunities cannot be inferred."""
     reasons, missing = Counter(), Counter()
     # Dynamic position interventions cannot be faithfully replayed from OHLC.
-    supported = (
-        {k for k, value in NUMERIC.items() if value[3] in ("指标", "权重与周期")}
-        | {k for k, value in FLAGS.items() if value[0] in ("指标", "权重与周期")}
-        | {
-            "entry_enabled",
-            "atr_stop",
-            "atr_stop_enabled",
-            "fixed_stop_pct",
-            "fixed_stop_enabled",
-            "stop_floor_pct",
-            "target_1",
-            "target_2",
-            "target_1_ratio",
-            "target_1_enabled",
-            "target_2_enabled",
-            "min_rr_override",
-        }
-    )
     changes = [k for k in parameters if parameters[k] != current.get(k) and k != "overrides"]
     override_changes = {
         k
         for k in set(parameters.get("overrides", {})) | set(current.get("overrides", {}))
         if parameters.get("overrides", {}).get(k, True) != current.get("overrides", {}).get(k, True)
     }
-    unsupported = sorted(set(changes + list(override_changes)) - supported)
+    unsupported = sorted(set(changes + list(override_changes)) - REPLAYABLE)
     if unsupported:
         reasons["这些参数的历史回放尚不支持：" + ", ".join(unsupported)] += 1
     paths = paths or PublicPaths(market)
@@ -160,8 +163,21 @@ def assess(
             return rows
         return [rows[(i * (len(rows) - 1)) // (limit - 1)] for i in range(limit)]
 
-    sampled = {"train": even_sample(train), "holdout": even_sample(holdout)}
+    matched = (
+        bool(changes)
+        and not override_changes
+        and set(changes) <= entry_replay.eligible_keys(current)
+        and all(t.get("kind") == "paper" for t in train + holdout)
+    )
+    sampled = (
+        {"train": train, "holdout": holdout}
+        if matched
+        else {"train": even_sample(train), "holdout": even_sample(holdout)}
+    )
     for group, trades in (("holdout", sampled["holdout"]), ("train", sampled["train"])):
+        if matched:
+            outcomes[group] = entry_replay.replay(trades, current, parameters, missing)
+            continue
         for t in trades:
             try:
                 with store.connect() as db:
@@ -178,6 +194,10 @@ def assess(
                     raise ValueError("币本位历史收益模拟尚未验证")
                 now = quote.get("received_at") or quote["timestamp"]
                 item = {"id": sig.get("id", "replay"), "symbol": sig["symbol"], "exchange": sig["exchange"]}
+                if sig.get("group") or any(
+                    x.get("name") == "BTC 市场情绪参考" for x in sig.get("breakdown") or []
+                ):
+                    item["group"] = sig.get("group") or "crypto"
                 old = evaluate(
                     item,
                     bars,
@@ -239,6 +259,7 @@ def assess(
 
         return {
             "samples": len(rows),
+            "changed_outcomes": sum(abs(r["before"] - r["after"]) > 1e-10 for r in rows),
             "candidate_entries": sum(r["accepted"] for r in rows),
             "before": metrics("before"),
             "after": metrics("after"),
@@ -248,10 +269,14 @@ def assess(
     h = groups["holdout"]
     if groups["train"]["samples"] < minimum or h["samples"] < minimum:
         reasons["生成集或样本外集有效回放少于最小数量"] += 1
+    if not sampled["train"] or groups["train"]["samples"] / len(sampled["train"]) * 100 < coverage_pct:
+        reasons[f"前段回放覆盖率不足{coverage_pct}%"] += 1
     if not sampled["holdout"] or h["samples"] / len(sampled["holdout"]) * 100 < coverage_pct:
         reasons[f"样本外回放覆盖率不足{coverage_pct}%"] += 1
     if h["candidate_entries"] < minimum:
         reasons["样本外候选有效入场数量不足"] += 1
+    if h["samples"] and not h["changed_outcomes"]:
+        reasons["候选未改变任何一笔回放盈亏"] += 1
     if h["after"]["net_return_pct"] - h["before"]["net_return_pct"] <= improvement_pct:
         reasons["样本外模拟净收益未改善"] += 1
     if h["after"]["max_drawdown_pct"] - h["before"]["max_drawdown_pct"] > max_drawdown_increase_pct:
@@ -264,7 +289,9 @@ def assess(
         "eligible": {"train": len(train), "holdout": len(holdout)},
         "selected": {k: len(v) for k, v in sampled.items()},
         "requests": paths.requests,
-        "kind": "5m_static_equal_notional",
+        "kind": "paper_entry_filter" if matched else "5m_static_equal_notional",
         "not_actual_pnl": True,
-        "assumptions": "仅历史已成交入场；入场后第一个完整5分钟K线至平仓前最后完整K线，固定等名义金额、固定止损和分批止盈；同K线止损优先；每侧0.07%估算成本；未模拟首尾不完整K线、资金费、动态干预、错过的信号及真实成交。",
+        "assumptions": "逐笔重算已成交模拟单的入场条件。保留时沿用原有退出及扣费净盈亏，按首次开仓名义价值归一；过滤时计零。未模拟新增机会、仓位联动、后续信号变化或资金复用。"
+        if matched
+        else "仅历史已成交入场；入场后第一个完整5分钟K线至平仓前最后完整K线，固定等名义金额、固定止损和分批止盈；同K线止损优先；每侧0.07%估算成本；未模拟首尾不完整K线、资金费、动态干预、错过的信号及真实成交。",
     }

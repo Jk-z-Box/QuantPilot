@@ -64,7 +64,8 @@ const actions = {
   evidence_missing: "交易证据不足",
   unchanged_proposal: "参数无变化",
   invalid_proposal: "方案校验未通过",
-  validation_failed: "样本外验证未通过",
+  validation_failed: "验证未通过",
+  review_failed: "复盘失败",
 };
 function scoreText(v) {
   return v === null || v === undefined ? "待评分" : v + " / 100";
@@ -72,12 +73,32 @@ function scoreText(v) {
 function metricCells(m) {
   return `<td class="number">${fmt(m.net_pnl)}</td><td class="number">${fmt(m.profit_factor)}</td><td class="number">${fmt(m.payoff_ratio)}</td><td class="number">${m.trades}</td>`;
 }
+function reviewOutcome(r) {
+  if (r.action === "review_failed" && r.error_kind === "timeout") return "AI 响应超时";
+  if (r.action !== "validation_failed") return actions[r.action] || r.action;
+  return r.candidates?.some(c => c.final_validation) ? "最终验证未通过" : "候选筛选未通过";
+}
+function reviewEvidence(r) {
+  const lines = [];
+  if (r.table_rows) lines.push(`另发送 ${r.table_rows} 笔按时间排序的入场与盈亏简表，与明细有重叠`);
+  if (r.attempts === 2) lines.push("首次超时，已用精简数据重试一次");
+  if (r.ledger_omitted) lines.push(`统计中有 ${r.ledger_omitted} 笔未进入证据窗口`);
+  if (r.invalid_candidates?.length) lines.push(`候选 ${r.invalid_candidates.join("、")} 参数无效，已单独拒绝`);
+  if (r.action === "validation_failed") {
+    const final = r.candidates?.find(c => c.final_validation)?.final_validation;
+    const reasons = final ? Object.keys(final.reasons) : [...new Set((r.candidates || []).flatMap(c => Object.keys(c.validation.reasons)))];
+    if (reasons.length) lines.push((final ? "最终验证" : "筛选") + "未通过，" + reasons.join("、"));
+  }
+  const notes = lines.map(t => `<p class="fine">${esc(t)}</p>`).join("");
+  if (!r.filter_trials?.length) return notes;
+  return notes + `<details><summary>生成集逐笔试算 · ${r.filter_trials.length} 组</summary><p class="fine">仅用于提出候选。按每笔初始名义价值归一，净变化以百分点表示。</p>${r.filter_trials.map(t => `<p class="fine">${esc(t.parameter)} → ${esc(String(t.value))} · 复算 ${t.pairs} 笔 · 过滤 ${t.filtered} 笔（盈利 ${t.filtered_wins} / 亏损 ${t.filtered_losses}）· 净变化 ${fmt(t.delta_pct_points, 4)}</p>`).join("")}</details>`;
+}
 function candidateDetails(r) {
   if (!r.candidates?.length) return "";
   return `<details><summary>查看候选与验证 · ${r.candidates.length} 项</summary>${r.candidates.map((c, i) => {
     const v = c.validation, h = v.groups.holdout, tr = v.groups.train;
     const final = c.final_validation, f = final?.groups.holdout;
-    return `<div class="notice-box"><b>候选 ${i + 1} · 筛选${v.passed ? "通过" : "未通过"}${final ? ` · 最终验证${final.passed ? "通过" : "未通过"}` : ""}</b><p>${esc(c.hypothesis)}</p>${c.limitation ? `<p>${esc(c.limitation)}</p>` : ""}<p class="fine">生成集 ${tr.samples}/${v.selected.train}；筛选集 ${h.samples}/${v.selected.holdout}；候选有效入场 ${h.candidate_entries}。筛选集等名义模拟净变化：${fmt(h.before.net_return_pct)}% → ${fmt(h.after.net_return_pct)}%；模拟回撤：${fmt(h.before.max_drawdown_pct)}% → ${fmt(h.after.max_drawdown_pct)}%。</p>${final ? `<p class="fine">最终验证 ${f.samples}/${final.selected.holdout}；候选有效入场 ${f.candidate_entries}。模拟净变化 ${fmt(f.before.net_return_pct)}% → ${fmt(f.after.net_return_pct)}%；模拟回撤 ${fmt(f.before.max_drawdown_pct)}% → ${fmt(f.after.max_drawdown_pct)}%。</p>${Object.keys(final.reasons).length ? `<p>最终验证未通过：${esc(Object.keys(final.reasons).join('；'))}</p>` : ""}` : ""}<p class="fine">${esc(v.assumptions)}</p>${Object.keys(v.reasons).length ? `<p>筛选未通过：${esc(Object.keys(v.reasons).join('；'))}</p>` : ""}${Object.keys(v.missing).length ? `<p class="fine">无法回放：${esc(Object.entries(v.missing).map(([k,n]) => `${k} ${n} 笔`).join('；'))}</p>` : ""}<details><summary>查看候选参数变化</summary><pre class="logic-diff">${esc(JSON.stringify(c.changes, null, 2))}</pre></details></div>`;
+    return `<div class="notice-box"><b>候选 ${i + 1} · 筛选${v.passed ? "通过" : "未通过"}${final ? ` · 最终验证${final.passed ? "通过" : "未通过"}` : ""}</b><p>${esc(c.hypothesis)}</p>${c.limitation ? `<p>${esc(c.limitation)}</p>` : ""}<p class="fine">生成集 ${tr.samples}/${v.selected.train}；筛选集 ${h.samples}/${v.selected.holdout}；候选有效入场 ${h.candidate_entries}。${h.changed_outcomes != null ? `盈亏变化 ${h.changed_outcomes} 笔。` : ""}筛选集等名义模拟净变化：${fmt(h.before.net_return_pct, 4)}% → ${fmt(h.after.net_return_pct, 4)}%；模拟回撤：${fmt(h.before.max_drawdown_pct)}% → ${fmt(h.after.max_drawdown_pct)}%。</p>${final ? `<p class="fine">最终验证 ${f.samples}/${final.selected.holdout}；候选有效入场 ${f.candidate_entries}。${f.changed_outcomes != null ? `盈亏变化 ${f.changed_outcomes} 笔。` : ""}模拟净变化 ${fmt(f.before.net_return_pct, 4)}% → ${fmt(f.after.net_return_pct, 4)}%；模拟回撤 ${fmt(f.before.max_drawdown_pct)}% → ${fmt(f.after.max_drawdown_pct)}%。</p>${Object.keys(final.reasons).length ? `<p>最终验证未通过：${esc(Object.keys(final.reasons).join('；'))}</p>` : ""}` : ""}<p class="fine">${esc(v.assumptions)}</p>${Object.keys(v.reasons).length ? `<p>筛选未通过：${esc(Object.keys(v.reasons).join('；'))}</p>` : ""}${Object.keys(v.missing).length ? `<p class="fine">无法回放：${esc(Object.entries(v.missing).map(([k,n]) => `${k} ${n} 笔`).join('；'))}</p>` : ""}<details><summary>查看候选参数变化</summary><pre class="logic-diff">${esc(JSON.stringify(c.changes, null, 2))}</pre></details></div>`;
   }).join("")}</details>`;
 }
 function fillForm(form, values) {
@@ -204,7 +225,7 @@ async function loadManagement(force = false) {
             .reverse()
             .map(
               (r) =>
-                `<tr><td>${time(r.at)}<small>${esc(r.version.slice(0, 8))}</small></td><td>${scoreText(r.score)}<small>合格线 ${r.passing_score}</small></td><td><span class="badge">${esc(actions[r.action] || r.action)}</span></td>${metricCells(r.metrics)}<td class="review-summary">${esc(r.summary)}${r.evidence_sampling ? `<p class="fine">生成集证据 ${r.evidence_sampling.total} 笔 · 标记完整 ${r.evidence_sampling.complete_available} 笔 · 实际发送 ${r.evidence_sampling.included} 笔 · 省略 ${r.evidence_sampling.omitted} 笔</p>` : `<p class="fine">旧记录未保存实际发送数量</p>`}${r.split ? `<p class="fine">生成集 ${r.split.train} 笔 · 筛选集 ${r.split.selection} 笔 · 最终验证 ${r.split.holdout} 笔 · 重叠或缺失 ${r.split.overlap_or_missing} 笔 · 其他版本或条件 ${r.split.other_version_or_policy} 笔</p>` : ""}${candidateDetails(r)}${r.proposal_reason ? `<p>${esc(r.proposal_reason)}</p>` : ""}${r.validation ? `<p class="fine">${esc(r.validation)}</p>` : ""}${r.comparison ? `<p class="fine">历史入场规则复算 ${r.comparison.samples} 笔，决策变化 ${r.comparison.changed_decisions} 笔；不是收益回测。</p>` : ""}${r.changes ? `<details><summary>查看修改前后 · ${Object.keys(r.changes).length} 项</summary><pre class="logic-diff">${esc(JSON.stringify(r.changes, null, 2))}</pre></details>` : ""}${r.weaknesses?.length ? `<ul>${r.weaknesses.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</td></tr>`,
+                `<tr><td>${time(r.at)}<small>${esc(r.version.slice(0, 8))}</small></td><td>${scoreText(r.score)}<small>合格线 ${r.passing_score}</small></td><td><span class="badge">${esc(reviewOutcome(r))}</span></td>${metricCells(r.metrics)}<td class="review-summary">${esc(r.summary)}${r.evidence_sampling ? `<p class="fine">生成集 ${r.evidence_sampling.total} 笔 · 完整 ${r.evidence_sampling.complete_available} 笔 · AI 收到 ${r.evidence_sampling.included} 笔明细及分组统计 · 其余 ${r.evidence_sampling.omitted} 笔未发明细</p>` : `<p class="fine">本次没有可用的发送统计</p>`}${r.split ? `<p class="fine">生成集 ${r.split.train} 笔 · 筛选集 ${r.split.selection} 笔 · 最终验证 ${r.split.holdout} 笔 · 重叠或缺失 ${r.split.overlap_or_missing} 笔 · 其他版本或条件 ${r.split.other_version_or_policy} 笔</p>` : ""}${reviewEvidence(r)}${candidateDetails(r)}${r.proposal_reason ? `<p>${esc(r.proposal_reason)}</p>` : ""}${r.validation ? `<p class="fine">${esc(r.validation)}</p>` : ""}${r.comparison ? `<p class="fine">历史入场规则复算 ${r.comparison.samples} 笔，决策变化 ${r.comparison.changed_decisions} 笔；不是收益回测。</p>` : ""}${r.changes ? `<details><summary>查看修改前后 · ${Object.keys(r.changes).length} 项</summary><pre class="logic-diff">${esc(JSON.stringify(r.changes, null, 2))}</pre></details>` : ""}${r.weaknesses?.length ? `<ul>${r.weaknesses.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</td></tr>`,
             )
             .join("")}</tbody></table>`
         : '<div class="management-empty">还没有复盘记录。连接 AI 后可立即复盘，或开启定期复盘。</div>';

@@ -1,5 +1,10 @@
 # Validation / 驗證紀錄
 
+## 0.16.1
+
+- Python 3.12 passed all 612 tests with 84% line coverage. A 120-trade fixture exercised the journal join, training-only prompt, paired screening, independent final validation, archive, immediate application and restoration. Only the model response was stubbed in that test.
+- Regression coverage includes accidental overrides, malformed sibling patches, incomplete evidence, losing final candidates and bounded Codex timeout retry. Ruff, JavaScript parsing, the review renderer smoke test and shell syntax checks passed.
+
 ## 0.16.0
 
 - Python 3.12 local suite: 595 tests passed; Ruff, JavaScript syntax and installer shell syntax passed. Tests cover chronological separation and boundary overlaps, candidate selection followed by a separate final validation, stale configuration, atomic archive and observation status, incomplete data, unsupported changes and same-candle stop-first ordering.

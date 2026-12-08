@@ -478,10 +478,11 @@ def test_ordinary_ai_failure_does_not_abort_other_stop_protection(
 def test_schema_has_all_ai_adjustable_parameters():
     from quantpilot.v2.logic import assessment_schema
 
-    schema = assessment_schema()["$defs"]["Parameters"]
-    assert set(schema["required"]) == set(Parameters.model_fields)
-    assert schema["properties"]["overrides"]["additionalProperties"] is False
-    assert "volume_confirm_enabled" in schema["properties"]
+    schema = assessment_schema()["$defs"]["Change"]
+    assert set(schema["required"]) == {"parameter", "value"}
+    fields = schema["properties"]["parameter"]["enum"]
+    assert "volume_confirm_enabled" in fields and "weight_macd" in fields
+    assert "overrides" not in fields and "add_default_ratio" not in fields
 
 
 def test_disabled_indicator_lookback_does_not_block_history():

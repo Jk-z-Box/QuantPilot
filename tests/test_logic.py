@@ -67,7 +67,19 @@ def mock_review(monkeypatch, workspace, score=80, proposal=None, mutate=None):
                                     "score": score,
                                     "summary": "基于已实现净收益评估",
                                     "weaknesses": ["样本仍有限"],
-                                    "proposal": proposal,
+                                    "candidates": [
+                                        {
+                                            "changes": [
+                                                {"parameter": k, "value": v}
+                                                for k, v in proposal.items()
+                                                if workspace.logic.current()["parameters"].get(k) != v
+                                            ],
+                                            "hypothesis": "测试",
+                                            "limitation": "",
+                                        }
+                                    ]
+                                    if proposal
+                                    else [],
                                 }
                             ),
                         }
@@ -310,16 +322,13 @@ def test_only_selection_winner_uses_final_sample(monkeypatch, workspace):
 
     add_history(workspace)
     workspace.logic.settings({**ReviewSettings().model_dump(), "auto_optimize": True})
-    old = workspace.logic.current()
     mock_review(monkeypatch, workspace, 50)
     answer = {
         "score": 50,
         "summary": "评分偏低",
         "weaknesses": [],
-        "proposal": None,
-        "proposal_reason": "验证假设",
         "candidates": [
-            {"parameters": {**old["parameters"], "ema_fast": n}, "hypothesis": str(n), "limitation": ""}
+            {"changes": [{"parameter": "ema_fast", "value": n}], "hypothesis": str(n), "limitation": ""}
             for n in (21, 22, 23)
         ],
     }

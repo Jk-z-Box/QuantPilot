@@ -243,12 +243,23 @@ def sample(workspace):
         db.execute("DELETE FROM v2_equity_curve WHERE at<?", (now - 180 * 86400,))
 
 
-def review_evidence(store, start, end):
+def review_evidence(store, start, end, scope=None):
     with store.connect() as db:
-        rows = db.execute(
-            "SELECT * FROM v2_trade_journal WHERE closed>=? AND closed<=? ORDER BY closed DESC LIMIT 100",
-            (start, end),
-        ).fetchall()
+        if scope:
+            # Match the performance ledger before applying the memory bound. Stream large snapshots.
+            version, policy = scope
+            rows = db.execute(
+                "SELECT j.* FROM v2_trade_journal j JOIN logic_trades t ON t.id=j.id "
+                "WHERE t.closed_at BETWEEN ? AND ? AND t.version=? AND t.policy=? AND t.demo=0 "
+                "AND NOT EXISTS (SELECT 1 FROM logic_sample_exclusions x WHERE x.trade_id=j.id) "
+                "ORDER BY t.closed_at DESC,t.id DESC LIMIT 1000",
+                (start, end, version, json.dumps(policy, sort_keys=True)),
+            )
+        else:
+            rows = db.execute(
+                "SELECT * FROM v2_trade_journal WHERE closed>=? AND closed<=? ORDER BY closed DESC LIMIT 100",
+                (start, end),
+            )
         trades = []
         groups = {}
         for r in rows:
@@ -273,6 +284,10 @@ def review_evidence(store, start, end):
                 events=events,
             )
             d.pop("bars", None)
+            d.setdefault(
+                "settlement_currency",
+                "USDT" if (d.get("signal", {}).get("symbol") or "").endswith("/USDT:USDT") else None,
+            )
             observed = d.get("signal", {}).get("indicators") or {}
             directions = {s.get("trend") for s in observed.values() if s.get("trend")}
             regime = (
