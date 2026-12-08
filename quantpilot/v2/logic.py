@@ -258,7 +258,7 @@ def reserve_alternative(data, review, policy, generation):
         and review["score"] < config["passing_score"]
     ):
         return None
-    original = data["current"]["parameters"]
+    original = Parameters.model_validate(data["current"]["parameters"]).model_dump()
     for c in review["candidates"]:
         v = c["validation"]
         if not v["passed"] or v.get("kind") != "paper_entry_filter" or "final_validation" in c:
@@ -341,14 +341,6 @@ class LogicEngine:
             db.execute("INSERT OR IGNORE INTO kv VALUES (?,?)", ("v2_logic", json.dumps(initial)))
             data = self.store.read(db, "v2_logic")
             data["settings"] = ReviewSettings.model_validate(data["settings"]).model_dump()
-            if "forward" not in data:
-                data["forward"] = reserve_alternative(
-                    data,
-                    data["reviews"][-1] if data["reviews"] else None,
-                    evaluation_policy(self.store.read(db, "v2_preferences")),
-                    self.history_scope(db)["generation"],
-                )
-            self.store.write(db, "v2_logic", data)
             if data["current"]["parameters"].get("semantics_version") != 2:
                 original = json.loads(json.dumps(data))
                 for v in [data["current"], *(a["version"] for a in data["archives"])]:
@@ -359,6 +351,21 @@ class LogicEngine:
                 self.store.write(db, "v2_logic_pre_v012", original)
                 self.store.write(db, "v2_logic", data)
                 self.store.audit(db, "logic_switch_migration", {"semantics_version": 2})
+            legacy = (
+                data["current"]["parameters"]
+                != Parameters.model_validate(data["current"]["parameters"]).model_dump()
+            )
+            if "forward" not in data or (
+                legacy and not data.get("forward") and not data.get("forward_canonicalized")
+            ):
+                data["forward"] = reserve_alternative(
+                    data,
+                    data["reviews"][-1] if data["reviews"] else None,
+                    evaluation_policy(self.store.read(db, "v2_preferences")),
+                    self.history_scope(db)["generation"],
+                )
+            data["forward_canonicalized"] = True
+            self.store.write(db, "v2_logic", data)
             for key in ("v2_ledgers", "v2_managed"):
                 rows = self.store.read(db, key)
                 for row in rows.values():
@@ -504,7 +511,8 @@ class LogicEngine:
         if data["current"]["id"] != expected:
             raise ValueError("量化逻辑已被更新，请刷新后再保存")
         params = Parameters.model_validate(params).model_dump()
-        if not force and params == data["current"]["parameters"]:
+        before_parameters = Parameters.model_validate(data["current"]["parameters"]).model_dump()
+        if not force and params == before_parameters:
             raise ValueError("参数没有变化，无需建立新版本")
         reviewed = next(
             (
@@ -530,7 +538,6 @@ class LogicEngine:
         data["archives"] = (sorted(unique.values(), key=lambda a: a["archived_at"]) + [archive])[
             -data["settings"]["max_backups"] :
         ]
-        before_parameters = data["current"]["parameters"]
         data["forward"] = None
         data["current"] = version(params, source, note)
         changes = {

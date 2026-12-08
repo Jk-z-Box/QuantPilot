@@ -269,3 +269,27 @@ def test_forward_cancelled(workspace, monkeypatch, reason):
             Edit(expected_version=old["id"], parameters={**old["parameters"], "ema_fast": 25})
         )
     assert workspace.logic.state()["forward"] is None
+
+
+def test_prior_release_missing_sentiment_and_retired_account_fields(workspace, monkeypatch):
+    from quantpilot.v2.logic import LogicEngine
+
+    old = prepare_forward(workspace, monkeypatch)
+    with workspace.store.transaction() as db:
+        d = workspace.store.read(db, "v2_logic")
+        d["forward"] = None
+        d.pop("forward_canonicalized")
+        legacy = {k: v for k, v in old["parameters"].items() if "sentiment" not in k}
+        d["current"]["parameters"] = {
+            **legacy,
+            "portfolio_risk_multiple": 3.0,
+            "group_exposure_fraction": 0.75,
+        }
+        workspace.store.write(db, "v2_logic", d)
+    engine = LogicEngine(workspace)
+    pending = engine.state()["forward"]
+    assert pending["candidate"]["parameters"] == {**old["parameters"], "weight_macd": 12}
+    assert LogicEngine(workspace).state()["forward"]["since"] == pending["since"]
+    engine.settings(ReviewSettings().model_dump())
+    engine.settings({**ReviewSettings().model_dump(), "auto_optimize": True})
+    assert LogicEngine(workspace).state()["forward"] is None

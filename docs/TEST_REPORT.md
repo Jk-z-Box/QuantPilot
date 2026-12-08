@@ -1,5 +1,9 @@
 # Validation / 驗證紀錄
 
+## 0.16.3
+
+- All 618 tests passed. The upgrade regression covers retired account limits and missing sentiment defaults in an older stored strategy, one-time registration, restart and cancellation. The canonical comparison was also checked against a read-only production snapshot.
+
 ## 0.16.2
 
 - All 617 Python tests passed. New scenarios cover the unused alternate after a failed final test, frozen first 20 new trades, withholding future evidence, restart persistence, successful promotion, one-time failure and cancellation on configuration or strategy changes. Ruff, JavaScript and shell syntax checks passed.
