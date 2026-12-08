@@ -75,7 +75,7 @@ function metricCells(m) {
   return `<td class="number">${fmt(m.net_pnl)}</td><td class="number">${fmt(m.profit_factor)}</td><td class="number">${fmt(m.payoff_ratio)}</td><td class="number">${m.trades}</td>`;
 }
 function reviewOutcome(r) {
-  if (r.stage === "already_checked") return "相同样本已验证";
+  if (r.stage === "already_checked") return "相同样本已验证或全被过滤";
   if (r.stage === "forward_failed") return "新增样本验证未通过";
   if (r.action === "review_failed" && r.error_kind === "timeout") return "AI 响应超时";
   if (r.action !== "validation_failed") return actions[r.action] || r.action;
@@ -116,7 +116,7 @@ function candidateDetails(r) {
   if (!r.candidates?.length) return "";
   return `<details><summary>查看候选与验证 · ${r.candidates.length} 项</summary>${r.candidates.map((c, i) => {
     const v = c.validation, final = c.final_validation;
-    const status = c.selected && r.action === "optimized" ? "已生效" : c.already_checked ? "同一时期已验证" : c.forward_since ? "新增数据验证" : c.round ? "第 " + c.round + " 轮" : "历史方案";
+    const status = c.selected && r.action === "optimized" ? "已生效" : c.exhausted_filter ? "已跳过 · 同批样本较宽条件已过滤全部入场" : c.already_checked ? "同一时期已验证" : c.forward_since ? "新增数据验证" : c.round ? "第 " + c.round + " 轮" : "历史方案";
     return `<div class="notice-box"><b>候选 ${i + 1} · ${status}</b><p>${esc(c.hypothesis)}</p>
       ${c.limitation ? `<p class="fine">${esc(c.limitation)}</p>` : ""}
       ${replayDetails(v, "历史筛选")}${final ? replayDetails(final, c.forward_since ? "新增样本" : "最终验证") : ""}
@@ -127,7 +127,7 @@ function forwardPanel(queue, labels) {
   return queue.map(q => {
     const changes = Object.entries(q.candidate.changes).map(([key, v]) =>
       `${labels[key]?.title || key} ${v.before} → ${v.after}`).join("、");
-    return `<div><b>${esc(changes)} · ${q.collected} / ${q.target} 笔</b><p class="fine">${time(q.since)} 登记 · ${q.collected >= q.target ? "已收满，下一轮复盘验证" : "收集新开并平仓的模拟单"} · 尚未生效</p></div>`;
+    return `<div><b>${esc(changes)} · ${q.collected} / ${q.target} 笔</b><p class="fine">${time(q.since)} 登记 · ${q.candidate.validation?.kind === "5m_managed_equal_notional" ? "持仓路径回放，每段最多 10 笔" : "入场条件逐笔复算"} · ${q.collected >= q.target ? "已收满，下一轮复盘验证" : "收集新开并平仓的模拟单"} · 尚未生效</p></div>`;
   }).join("") + '<p class="fine">备选观察与新方案筛选同时进行。策略更新后旧备选自动取消。</p>';
 }
 function fillForm(form, values) {

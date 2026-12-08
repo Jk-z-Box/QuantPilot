@@ -148,7 +148,9 @@ def assess(
                     ).fetchone()
                 if not row:
                     raise ValueError("原始交易证据不存在")
-                t = {**t, **json.loads(row[0])}
+                if t.get("missing"):
+                    raise ValueError("缺少完整或单版本入场证据")
+                t = {**json.loads(row[0]), **t}
                 sig, quote, bars = t["signal"], t["entry_quote"], t["bars"]
                 if t.get("demo") or t.get("missing") or len(t.get("versions") or []) != 1:
                     raise ValueError("缺少完整或单版本入场证据")

@@ -1,5 +1,9 @@
 # Validation / 驗證紀錄
 
+## 0.17.1
+
+- Python 3.12 passed 640 tests with 85% line coverage. Four additional cases cover stricter single filters that cannot recover any entries, incomplete or unrelated evidence, one-time exit registration with event history, and simulated activation of a partial exit after collecting new samples. Ruff, JavaScript and shell syntax checks passed.
+
 ## 0.17.0
 
 - Python 3.12 passed 636 tests with 85% line coverage. Ruff, JavaScript and shell syntax checks passed. A Node smoke test exercised settings submission values, concurrent progress and action counts.

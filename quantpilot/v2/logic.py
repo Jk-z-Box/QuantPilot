@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import threading
@@ -305,6 +306,40 @@ def revision_request(payload, candidates, invalid):
     }
 
 
+def replay_family(candidate, original):
+    changes = set(candidate["changes"])
+    kind = candidate["validation"].get("kind")
+    if kind == "paper_entry_filter":
+        return bool(changes) and changes <= entry_replay.eligible_keys(original)
+    return kind == "5m_managed_equal_notional" and bool(changes) and changes <= EDITABLE
+
+
+def exhausted_filter(changes, previous):
+    """For identical cohorts a stricter one-dimensional cutoff cannot recover any entries."""
+    if len(changes) != 1:
+        return False
+    key = next(iter(changes))
+    if key not in ("max_atr_pct", "volume_multiplier"):
+        return False
+    for c in previous:
+        if set(c["changes"]) != {key} or c.get("forward_since"):
+            continue
+        final = c["final_validation"]
+        if final.get("kind") != "paper_entry_filter":
+            continue
+        group = final["groups"]["holdout"]
+        if (
+            not group["samples"]
+            or group["samples"] != final["selected"]["holdout"]
+            or group["candidate_entries"]
+        ):
+            continue
+        old, new = c["changes"][key]["after"], changes[key]["after"]
+        if new < old if key == "max_atr_pct" else new > old:
+            return True
+    return False
+
+
 def reserve_alternative(data, review, policy, generation):
     """Freeze one unused runner-up before any future outcomes are observed."""
     config = data["settings"]
@@ -322,9 +357,9 @@ def reserve_alternative(data, review, policy, generation):
     original = Parameters.model_validate(data["current"]["parameters"]).model_dump()
     for c in review["candidates"]:
         v = c["validation"]
-        if not v["passed"] or v.get("kind") != "paper_entry_filter" or "final_validation" in c:
+        if not v["passed"] or c.get("already_checked") or "final_validation" in c:
             continue
-        if not c["changes"] or not set(c["changes"]) <= entry_replay.eligible_keys(original):
+        if not replay_family(c, original):
             continue
         patch = {k: x["after"] for k, x in c["changes"].items()}
         if {**original, **patch} != c["parameters"]:
@@ -344,7 +379,7 @@ def reserve_alternative(data, review, policy, generation):
 
 def forward_rows(db, pending, end, details=False):
     """Freeze the first N closes after registration, including unusable rows in coverage."""
-    columns = "j.detail,j.kind,j.opened,j.closed" if details else "j.id"
+    columns = "j.id,j.detail,j.kind,j.opened,j.closed" if details else "j.id"
     rows = db.execute(
         "SELECT " + columns + " FROM v2_trade_journal j JOIN logic_trades t ON t.id=j.id "  # noqa: S608
         "WHERE j.opened>? AND j.closed BETWEEN j.opened AND ? AND j.kind='paper' "
@@ -361,8 +396,17 @@ def forward_rows(db, pending, end, details=False):
     if not details:
         return sum(1 for _ in rows)
     result = []
-    for r in rows:
+    for r in list(rows):
         item = json.loads(r["detail"])
+        item["trade_id"] = r["id"]
+        if pending["candidate"]["validation"].get("kind") == "5m_managed_equal_notional":
+            item["events"] = [
+                {"at": e["at"], "action": e["action"], "detail": json.loads(e["detail"])}
+                for e in db.execute(
+                    "SELECT at,action,detail FROM v2_trade_events WHERE trade_id=? ORDER BY at,id LIMIT 300",
+                    (r["id"],),
+                )
+            ]
         item.pop("bars", None)
         if item.get("versions") != [pending["version"]] or any(
             (item.get("signal") or {}).get(k) != v for k, v in pending["policy"].items()
@@ -425,6 +469,27 @@ class LogicEngine:
                     evaluation_policy(self.store.read(db, "v2_preferences")),
                     self.history_scope(db)["generation"],
                 )
+            if not data.get("managed_forward_migrated") and data["reviews"]:
+                last = data["reviews"][-1]
+                queue = queue_items(data.get("forward"))
+                # Preserve existing registrations. Only migrate unused exits from the last multi-round review.
+                if (
+                    last.get("rounds")
+                    and last["at"] + data["settings"]["lookback_days"] * 86400 > time.time()
+                ):
+                    for c in last.get("candidates", []):
+                        if len(queue) >= 3 or c["validation"].get("kind") != "5m_managed_equal_notional":
+                            continue
+                        pending = reserve_alternative(
+                            data,
+                            {**last, "candidates": [c]},
+                            evaluation_policy(self.store.read(db, "v2_preferences")),
+                            self.history_scope(db)["generation"],
+                        )
+                        if pending and all(q["candidate"]["parameters"] != c["parameters"] for q in queue):
+                            queue.append(pending)
+                    data["forward"] = pack_queue(queue)
+            data["managed_forward_migrated"] = True
             data["forward_canonicalized"] = True
             self.store.write(db, "v2_logic", data)
             for key in ("v2_ledgers", "v2_managed"):
@@ -1003,13 +1068,21 @@ class LogicEngine:
             new, seen = [], {json.dumps(q["candidate"]["parameters"], sort_keys=True) for q in queue}
             result["rounds"] = []
             last_closed = max((t["closed"] for t in holdout), default=0)
+            result["holdout_id"] = hashlib.sha256(
+                json.dumps([(t.get("trade_id"), t["closed"]) for t in holdout]).encode()
+            ).hexdigest()
             previously_checked = [
-                c["changes"]
+                c
                 for old in snapshot["reviews"]
                 if old["version"] == current["id"]
                 and old.get("policy") == snapshot["policy"]
                 and last_closed
-                and old.get("metrics", {}).get("to_at", 0) >= last_closed
+                and (
+                    old.get("holdout_id") == result["holdout_id"]
+                    if old.get("holdout_id")
+                    else old.get("metrics", {}).get("to_at", 0) >= last_closed
+                    and old.get("split") == result["split"]
+                )
                 for c in old.get("candidates", [])
                 if "final_validation" in c
             ]
@@ -1035,8 +1108,10 @@ class LogicEngine:
                             "validation": validation,
                         }
                     )
-                    if new[-1]["changes"] in previously_checked:
+                    if any(new[-1]["changes"] == c["changes"] for c in previously_checked):
                         new[-1]["already_checked"] = True
+                    elif exhausted_filter(new[-1]["changes"], previously_checked):
+                        new[-1].update(already_checked=True, exhausted_filter=True)
                     added += 1
                 result["rounds"].append(
                     {
@@ -1111,12 +1186,13 @@ class LogicEngine:
                     limitation=frozen["limitation"],
                 )
                 params = apply_changes(original, patch)
-                if params != frozen["parameters"] or not set(frozen["changes"]) <= entry_replay.eligible_keys(
-                    original
-                ):
+                if params != frozen["parameters"] or not replay_family(frozen, original):
                     raise ValueError("备选参数已变更")
+                if frozen["validation"]["kind"] == "5m_managed_equal_notional":
+                    # Bound extra work per mature alternative, reusing historical and future path cache.
+                    paths.max_requests = max(paths.max_requests, paths.requests + 20)
                 check = validate(params, selection, future)
-                if check["kind"] != "paper_entry_filter":
+                if check["kind"] != frozen["validation"]["kind"]:
                     raise ValueError("前向数据不符合模拟配对条件")
                 frozen.update(final_validation=check, forward_since=q["since"])
                 checked.append(frozen)

@@ -209,3 +209,120 @@ def test_no_first_idea_gets_bounded_revision_without_prior_results(workspace, mo
     assert "final_validation" not in calls[0]["instructions"]
     assert result["rounds"][0]["new"] == 0 and result["rounds"][1]["passed"] == 1
     assert workspace.logic.current()["note"] == result["candidates"][0]["hypothesis"]
+
+
+def test_tighter_atr_cannot_displace_new_candidate_on_same_zero_entry_period(workspace, monkeypatch):
+    prepare_forward(workspace, monkeypatch)
+    engine = workspace.logic
+    engine.settings({**engine.state()["settings"], "review_rounds": 1})
+    responses(monkeypatch, answer(suggestion(("max_atr_pct", 0.01)), suggestion(("volume_multiplier", 1.25))))
+    outcome = engine.review()
+    blocked, alternative = outcome["candidates"]
+    assert blocked["exhausted_filter"] and "final_validation" not in blocked
+    assert alternative["selected"] and outcome["action"] == "optimized"
+
+
+def test_migrate_unused_managed_alternative_once_and_load_new_events(workspace, monkeypatch):
+    from quantpilot.v2.logic import forward_rows
+
+    old = prepare_forward(workspace, monkeypatch)
+    with workspace.store.transaction() as db:
+        data = workspace.store.read(db, "v2_logic")
+        data.pop("managed_forward_migrated")
+        c = json.loads(json.dumps(data["forward"]["candidate"]))
+        c["parameters"] = {**old["parameters"], "target_1_ratio": 0.6}
+        c["changes"] = {"target_1_ratio": {"before": 0.5, "after": 0.6}}
+        c["validation"]["kind"] = "5m_managed_equal_notional"
+        data["reviews"][-1]["candidates"].append(c)
+        workspace.store.write(db, "v2_logic", data)
+    engine = LogicEngine(workspace)
+    q = engine.state()["forward_queue"]
+    assert len(q) == 2 and q[1]["candidate"]["changes"] == c["changes"]
+    assert q[1]["since"] > q[0]["since"]
+    assert LogicEngine(workspace).state()["forward_queue"] == q
+    with workspace.store.transaction() as db:
+        db.execute(
+            "UPDATE v2_trade_journal SET opened=?,closed=? WHERE id='0'",
+            (q[1]["since"] + 1, q[1]["since"] + 2),
+        )
+        db.execute(
+            "INSERT INTO v2_trade_events(trade_id,account_id,instrument_id,at,action,detail) VALUES ('0','a','i',?,'close','{}')",
+            (q[1]["since"] + 2,),
+        )
+        rows = forward_rows(db, q[1], q[1]["since"] + 3, details=True)
+        assert rows[0]["trade_id"] == "0" and rows[0]["events"][0]["action"] == "close"
+    engine.settings({**engine.state()["settings"], "auto_optimize": False})
+    assert not LogicEngine(workspace).state()["forward_queue"]
+
+
+def test_exhausted_filter_requires_matching_family_and_complete_history():
+    from quantpilot.v2.logic import exhausted_filter
+
+    v = {
+        "kind": "paper_entry_filter",
+        "groups": {"holdout": {"samples": 19, "candidate_entries": 0}},
+        "selected": {"holdout": 20},
+    }
+    prior = [{"changes": {"volume_multiplier": {"after": 1.5}}, "final_validation": v}]
+    assert not exhausted_filter({"volume_multiplier": {"after": 2}}, prior)
+    v["groups"]["holdout"]["samples"] = 20
+    assert exhausted_filter({"volume_multiplier": {"after": 2}}, prior)
+    assert not exhausted_filter({"volume_multiplier": {"after": 1.25}}, prior)
+    assert not exhausted_filter({"max_atr_pct": {"after": 0.01}}, prior)
+    assert not exhausted_filter({"volume_multiplier": {"after": 2}, "weight_macd": {"after": 18}}, prior)
+
+
+def test_mature_exit_validates_new_paths_and_activates(workspace, monkeypatch):
+    from test_review_patches import sample
+
+    old = prepare_forward(workspace, monkeypatch)
+    engine = workspace.logic
+    with workspace.store.transaction() as db:
+        data = workspace.store.read(db, "v2_logic")
+        pending = data["forward"]
+        pending["since"] = start = time.time() - 1000
+        c = pending["candidate"]
+        c["parameters"] = {**old["parameters"], "target_1_ratio": 0.6}
+        c["changes"] = {"target_1_ratio": {"before": 0.5, "after": 0.6}}
+        c["validation"]["kind"] = "5m_managed_equal_notional"
+        workspace.store.write(db, "v2_logic", data)
+        for i in range(120):
+            t = sample(i)
+            t.update(versions=[old["id"]], bars={"1h": [1]}, entry_quote={"timestamp": 1})
+            t["signal"].update(parameters=old["parameters"], exchange="gate")
+            if i < 100:
+                db.execute("UPDATE v2_trade_journal SET detail=? WHERE id=?", (json.dumps(t), str(i)))
+            else:
+                tid = f"forward-{i}"
+                db.execute(
+                    "INSERT INTO logic_trades VALUES (?,?,?,?,?,?)",
+                    (tid, old["id"], start + i + 1, 1, False, json.dumps(pending["policy"], sort_keys=True)),
+                )
+                db.execute(
+                    "INSERT INTO v2_trade_journal VALUES(?,?,?,?,?,?,?,?)",
+                    (tid, "a", "i", old["id"], "paper", start + i, start + i + 1, json.dumps(t)),
+                )
+
+    def evaluate(item, bars, quote, evidence, profile, now, threshold, params):
+        r = params["target_1_ratio"]
+        return {
+            "valid": True,
+            "direction": "short",
+            "plan": {
+                "entry": 100,
+                "stop": 104,
+                "targets": [{"price": 98, "ratio": r}, {"price": 96, "ratio": 1 - r}],
+            },
+        }
+
+    def get(self, trade):
+        return [[0, 100, 100, 100, 100, 1], [300000, 100, 100, 97, 99, 1], [600000, 100, 100, 100, 100, 1]]
+
+    monkeypatch.setattr(backtest, "evaluate", evaluate)
+    monkeypatch.setattr(backtest.PublicPaths, "get", get)
+    mock_review(monkeypatch, workspace, 55)
+    assert engine.state()["forward"]["collected"] == 20
+    result = engine.review()
+    assert result["action"] == "optimized" and result["stage"] == "forward_passed"
+    assert result["candidates"][0]["final_validation"]["groups"]["holdout"]["samples"] == 10
+    assert engine.current()["parameters"]["target_1_ratio"] == 0.6 and not engine.state()["forward_queue"]
