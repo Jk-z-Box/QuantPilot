@@ -109,7 +109,7 @@ class Protocol:
             self.call(
                 "initialize",
                 {
-                    "clientInfo": {"name": "quantpilot", "title": "QuantPilot", "version": "0.16.1"},
+                    "clientInfo": {"name": "quantpilot", "title": "QuantPilot", "version": "0.16.2"},
                     "capabilities": {"experimentalApi": True},
                 },
                 15,

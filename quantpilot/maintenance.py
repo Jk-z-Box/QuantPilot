@@ -13,7 +13,7 @@ import httpx
 
 from .config import atomic_json
 
-VERSION = "0.16.1"
+VERSION = "0.16.2"
 REPOSITORY = "Jk-z-Box/QuantPilot"
 BRANCH = "main"
 STATUS = Path("/var/lib/quantpilot-maintenance/status.json")

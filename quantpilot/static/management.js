@@ -66,6 +66,7 @@ const actions = {
   invalid_proposal: "方案校验未通过",
   validation_failed: "验证未通过",
   review_failed: "复盘失败",
+  forward_wait: "等待新样本",
 };
 function scoreText(v) {
   return v === null || v === undefined ? "待评分" : v + " / 100";
@@ -74,12 +75,14 @@ function metricCells(m) {
   return `<td class="number">${fmt(m.net_pnl)}</td><td class="number">${fmt(m.profit_factor)}</td><td class="number">${fmt(m.payoff_ratio)}</td><td class="number">${m.trades}</td>`;
 }
 function reviewOutcome(r) {
+  if (r.stage === "forward_failed") return "新增样本验证未通过";
   if (r.action === "review_failed" && r.error_kind === "timeout") return "AI 响应超时";
   if (r.action !== "validation_failed") return actions[r.action] || r.action;
   return r.candidates?.some(c => c.final_validation) ? "最终验证未通过" : "候选筛选未通过";
 }
 function reviewEvidence(r) {
   const lines = [];
+  if (r.forward_progress) lines.push(`备选方案独立验证 · 新模拟交易 ${r.forward_progress.collected} / ${r.forward_progress.target} 笔`);
   if (r.table_rows) lines.push(`另发送 ${r.table_rows} 笔按时间排序的入场与盈亏简表，与明细有重叠`);
   if (r.attempts === 2) lines.push("首次超时，已用精简数据重试一次");
   if (r.ledger_omitted) lines.push(`统计中有 ${r.ledger_omitted} 笔未进入证据窗口`);
@@ -213,6 +216,13 @@ async function loadManagement(force = false) {
           )
           .join("")}</div></details>`;
       if (!reviewDirty) fillForm($("logicReviewForm"), fresh.settings);
+      const forward = fresh.forward;
+      $("logicForward").hidden = !forward;
+      if (forward) {
+        const changes = Object.entries(forward.candidate.changes).map(([key, v]) =>
+          `${labels[key]?.title || key} ${v.before} → ${v.after}`).join("、");
+        $("logicForward").innerHTML = `<b>备选方案待验证 · ${forward.collected} / ${forward.target} 笔</b><p>${esc(changes)}（尚未生效）</p><p class="fine">此方案已通过筛选。仅使用 ${time(forward.since)} 后新开并完整平仓的模拟单，满 ${forward.target} 笔后在下次复盘验证。验证前继续使用当前策略。评分合格、策略变化或关闭自动优化会取消备选。</p>`;
+      }
       const observation = fresh.observation;
       $("logicObservation").hidden = !observation;
       $("logicObservation").innerHTML = observation ? `<b>当前 AI 版本实际观察</b><p>已完成 ${observation.current.trades} / ${observation.target_trades} 笔；${observation.complete ? "已达到复盘样本数" : "继续积累样本"}。</p><p class="fine">优化前：${observation.baseline.trades} 笔，净盈亏 ${fmt(observation.baseline.net_pnl)}；当前版本：${observation.current.trades} 笔，净盈亏 ${fmt(observation.current.net_pnl)}。不同时段与样本不可直接视为因果比较。</p>` : "";

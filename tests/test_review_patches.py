@@ -173,3 +173,99 @@ def test_codex_timeout_one_compact_retry_and_durable_failure(workspace, monkeypa
         assert r["action"] == "review_failed" and r["error_kind"] == "timeout" and r["score"] is None
     else:
         assert r["attempts"] == 2 and r["action"] == "below"
+
+
+def prepare_forward(workspace, monkeypatch):
+    old = workspace.logic.current()
+    workspace.logic.settings({**ReviewSettings().model_dump(), "auto_optimize": True})
+    add_history(workspace, 100)
+    now = time.time() - 50000
+    with workspace.store.transaction() as db:
+        for i in range(100):
+            t = sample(i)
+            t["versions"] = [old["id"]]
+            t["signal"]["parameters"] = old["parameters"]
+            if i >= 80:
+                t["signal"]["indicators"]["1h"]["atr"] = 2
+            db.execute(
+                "INSERT INTO v2_trade_journal VALUES(?,?,?,?,?,?,?,?)",
+                (str(i), "a", "i", old["id"], "paper", now + t["opened"], now + t["closed"], json.dumps(t)),
+            )
+    mock_review(monkeypatch, workspace)
+    response = answer(suggestion(("max_atr_pct", 0.015)), suggestion(("weight_macd", 12)))
+    monkeypatch.setattr(
+        ai_client,
+        "response",
+        lambda *args: {
+            "status": "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": response}]}],
+        },
+    )
+    review = workspace.logic.review()
+    assert review["stage"] == "final_failed"
+    assert review["candidates"][0]["final_validation"]["groups"]["holdout"]["candidate_entries"] == 0
+    assert "final_validation" not in review["candidates"][1]
+    return old
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_runner_up_only_uses_fresh_trades_once(workspace, monkeypatch, success):
+    from quantpilot.v2.logic import LogicEngine
+
+    old = prepare_forward(workspace, monkeypatch)
+    engine = LogicEngine(workspace)
+    pending = engine.state()["forward"]
+    assert pending["collected"] == 0 and set(pending["candidate"]["changes"]) == {"weight_macd"}
+    calls = mock_review(monkeypatch, workspace, 55)
+    assert engine.review()["action"] == "forward_wait"
+    with workspace.store.transaction() as db:
+        d = workspace.store.read(db, "v2_logic")
+        d["forward"]["since"] = start = time.time() - 1000
+        workspace.store.write(db, "v2_logic", d)
+        for i in range(22):
+            t = sample(i, success)
+            t["versions"] = [old["id"]]
+            t["outcome"]["reason"] = "FUTURE_PRIVATE"
+            tid = "later" + str(i)
+            db.execute(
+                "INSERT INTO logic_trades VALUES (?,?,?,?,?,?)",
+                (tid, old["id"], time.time(), 1, False, json.dumps(pending["policy"], sort_keys=True)),
+            )
+            db.execute(
+                "INSERT INTO v2_trade_journal VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    tid,
+                    "a",
+                    "i",
+                    old["id"],
+                    "paper",
+                    start + i + 1 if i != 21 else start - 1,
+                    start + i + 2,
+                    json.dumps(t),
+                ),
+            )
+    assert engine.state()["forward"]["collected"] == 20
+    result = engine.review()
+    assert "FUTURE_PRIVATE" not in calls[-1]["input"]
+    assert result["stage"] == ("forward_passed" if success else "forward_failed")
+    assert result["action"] == ("optimized" if success else "validation_failed")
+    assert engine.current()["parameters"]["weight_macd"] == (12 if success else 9)
+    assert result["candidates"][0]["final_validation"]["groups"]["holdout"]["samples"] == 20
+    assert LogicEngine(workspace).state()["forward"] is None
+
+
+@pytest.mark.parametrize("reason", ["passing", "settings", "edit"])
+def test_forward_cancelled(workspace, monkeypatch, reason):
+    from quantpilot.v2.logic import Edit
+
+    old = prepare_forward(workspace, monkeypatch)
+    if reason == "passing":
+        mock_review(monkeypatch, workspace, 80)
+        assert workspace.logic.review()["action"] == "passing"
+    elif reason == "settings":
+        workspace.logic.settings(ReviewSettings().model_dump())
+    else:
+        workspace.logic.edit(
+            Edit(expected_version=old["id"], parameters={**old["parameters"], "ema_fast": 25})
+        )
+    assert workspace.logic.state()["forward"] is None

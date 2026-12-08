@@ -1,5 +1,9 @@
 # Validation / 驗證紀錄
 
+## 0.16.2
+
+- All 617 Python tests passed. New scenarios cover the unused alternate after a failed final test, frozen first 20 new trades, withholding future evidence, restart persistence, successful promotion, one-time failure and cancellation on configuration or strategy changes. Ruff, JavaScript and shell syntax checks passed.
+
 ## 0.16.1
 
 - Python 3.12 passed all 612 tests with 84% line coverage. A 120-trade fixture exercised the journal join, training-only prompt, paired screening, independent final validation, archive, immediate application and restoration. Only the model response was stubbed in that test.

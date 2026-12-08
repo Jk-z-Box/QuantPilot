@@ -470,6 +470,11 @@ class Workspace:
             raise ValueError("请先完成所选 AI 连接并选择模型；官方登录需获准使用 ChatGPT 计划")
         with self.store.transaction() as db:
             previous = self.store.read(db, "v2_preferences")
+            if any(previous[k] != prefs[k] for k in ("profile", "min_score", "ai_provider", "ai_model")):
+                logic = self.store.read(db, "v2_logic")
+                if logic.get("forward"):
+                    logic["forward"] = None
+                    self.store.write(db, "v2_logic", logic)
             self.store.write(db, "v2_preferences", prefs)
             if previous["ai_provider"] != prefs["ai_provider"]:
                 accounts = self.store.read(db, "v2_accounts")
@@ -953,7 +958,7 @@ class Workspace:
         return {
             "history_scope": self.logic.history_scope(),
             "position_changes": changes,
-            "version": "0.16.1",
+            "version": "0.16.2",
             "now": now,
             "demo": self.market.demo,
             "watchlist": self.store.get("v2_watchlist"),

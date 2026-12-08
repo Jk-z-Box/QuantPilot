@@ -244,6 +244,73 @@ def evaluation_policy(prefs):
     return {"profile": prefs["profile"], "min_score": prefs["min_score"]}
 
 
+def reserve_alternative(data, review, policy, generation):
+    """Freeze one unused runner-up before any future outcomes are observed."""
+    config = data["settings"]
+    if not (
+        review
+        and review.get("stage") == "final_failed"
+        and review.get("action") == "validation_failed"
+        and config["auto_optimize"]
+        and review["version"] == data["current"]["id"]
+        and review.get("policy") == policy
+        and review.get("sample_generation") == generation
+        and review["score"] < config["passing_score"]
+    ):
+        return None
+    original = data["current"]["parameters"]
+    for c in review["candidates"]:
+        v = c["validation"]
+        if not v["passed"] or v.get("kind") != "paper_entry_filter" or "final_validation" in c:
+            continue
+        if not c["changes"] or not set(c["changes"]) <= entry_replay.eligible_keys(original):
+            continue
+        patch = {k: x["after"] for k, x in c["changes"].items()}
+        if {**original, **patch} != c["parameters"]:
+            continue
+        return {
+            "source_review": review["id"],
+            "since": time.time(),
+            "version": review["version"],
+            "policy": policy,
+            "generation": generation,
+            "candidate": c,
+            "target": 20,
+            "expires": time.time() + config["lookback_days"] * 86400,
+        }
+    return None
+
+
+def forward_rows(db, pending, end, details=False):
+    """Freeze the first N closes after registration, including unusable rows in coverage."""
+    columns = "j.detail,j.kind,j.opened,j.closed" if details else "j.id"
+    rows = db.execute(
+        "SELECT " + columns + " FROM v2_trade_journal j JOIN logic_trades t ON t.id=j.id "  # noqa: S608
+        "WHERE j.opened>? AND j.closed BETWEEN j.opened AND ? AND j.kind='paper' "
+        "AND t.version=? AND t.policy=? AND t.demo=0 AND NOT EXISTS "
+        "(SELECT 1 FROM logic_sample_exclusions x WHERE x.trade_id=j.id) ORDER BY j.closed,j.id LIMIT ?",
+        (
+            pending["since"],
+            end,
+            pending["version"],
+            json.dumps(pending["policy"], sort_keys=True),
+            pending["target"],
+        ),
+    )
+    if not details:
+        return sum(1 for _ in rows)
+    result = []
+    for r in rows:
+        item = json.loads(r["detail"])
+        item.pop("bars", None)
+        if item.get("versions") != [pending["version"]] or any(
+            (item.get("signal") or {}).get(k) != v for k, v in pending["policy"].items()
+        ):
+            item["missing"] = ["version or policy"]
+        result.append({**item, "opened": r["opened"], "closed": r["closed"], "kind": r["kind"]})
+    return result
+
+
 class LogicEngine:
     def __init__(self, workspace):
         self.workspace, self.store = workspace, workspace.store
@@ -274,6 +341,13 @@ class LogicEngine:
             db.execute("INSERT OR IGNORE INTO kv VALUES (?,?)", ("v2_logic", json.dumps(initial)))
             data = self.store.read(db, "v2_logic")
             data["settings"] = ReviewSettings.model_validate(data["settings"]).model_dump()
+            if "forward" not in data:
+                data["forward"] = reserve_alternative(
+                    data,
+                    data["reviews"][-1] if data["reviews"] else None,
+                    evaluation_policy(self.store.read(db, "v2_preferences")),
+                    self.history_scope(db)["generation"],
+                )
             self.store.write(db, "v2_logic", data)
             if data["current"]["parameters"].get("semantics_version") != 2:
                 original = json.loads(json.dumps(data))
@@ -312,6 +386,7 @@ class LogicEngine:
             scope = {"generation": scope["generation"] + 1, "started_at": now}
             self.store.write(db, "v2_history_scope", scope)
             data = self.store.read(db, "v2_logic")
+            data["forward"] = None
             data.update(last_attempt=0, status="交易记录与复盘样本已重置，等待本轮新开并完整平仓的交易")
             self.store.write(db, "v2_logic", data)
             self.store.audit(db, "history_reset", scope)
@@ -342,6 +417,17 @@ class LogicEngine:
             data = self.store.read(db, "v2_logic")
             metrics = self.metrics(db, data["current"], data["settings"])
             scope = self.history_scope(db)
+            pending = data.get("forward")
+            if pending and (
+                pending["version"] != data["current"]["id"]
+                or pending["policy"] != policy
+                or pending["generation"] != scope["generation"]
+                or pending["expires"] <= time.time()
+                or not data["settings"]["auto_optimize"]
+            ):
+                pending = None
+            if pending:
+                pending = {**pending, "collected": forward_rows(db, pending, metrics["to_at"])}
         matching = next(
             (
                 r
@@ -376,6 +462,7 @@ class LogicEngine:
             "policy": policy,
             "metrics": metrics,
             "observation": observation,
+            "forward": pending,
             "running": self.running,
             "next_review_at": max(
                 time.time(), data["last_attempt"] + data["settings"]["interval_hours"] * 3600
@@ -399,7 +486,15 @@ class LogicEngine:
     def settings(self, body):
         with self.lock, self.store.transaction() as db:
             data = self.store.read(db, "v2_logic")
-            data["settings"] = ReviewSettings.model_validate(body).model_dump()
+            updated = ReviewSettings.model_validate(body).model_dump()
+            if any(
+                updated[k] != data["settings"][k]
+                for k in updated
+                if k.startswith("validation_")
+                or k in ("auto_optimize", "lookback_days", "passing_score", "minimum_trades")
+            ):
+                data["forward"] = None
+            data["settings"] = updated
             data["archives"] = data["archives"][-data["settings"]["max_backups"] :]
             self.store.write(db, "v2_logic", data)
             self.store.audit(db, "logic_settings", data["settings"])
@@ -436,6 +531,7 @@ class LogicEngine:
             -data["settings"]["max_backups"] :
         ]
         before_parameters = data["current"]["parameters"]
+        data["forward"] = None
         data["current"] = version(params, source, note)
         changes = {
             k: {"before": before_parameters.get(k), "after": v}
@@ -610,6 +706,7 @@ class LogicEngine:
         if snapshot["policy"] != evaluation_policy(prefs):
             raise ValueError("复盘期间配置已变更")
         context = ai_client.fingerprint(prefs, self.workspace.vault)
+        pending = snapshot.get("forward")
         enough = metrics["trades"] >= config["minimum_trades"]
         result = {
             "id": secrets.token_hex(12),
@@ -644,6 +741,11 @@ class LogicEngine:
             ]
             result["ledger_omitted"] = max(0, metrics["trades"] - len(evidence["closed_trade_evidence"]))
             filtered = len(evidence["closed_trade_evidence"]) - len(relevant)
+            if pending:
+                result["forward_progress"] = {
+                    k: pending[k] for k in ("source_review", "collected", "target", "since")
+                }
+                relevant = [t for t in relevant if t.get("closed", 0) <= pending["since"]]
             train, selection, holdout, split_omitted = backtest.split_history(relevant)
             # No holdout records, aggregates or current market context are sent to the model.
             evidence["closed_trade_evidence"] = train
@@ -709,6 +811,10 @@ class LogicEngine:
                     }
                 },
             }
+            if pending:
+                payload["instructions"] += (
+                    " A prior screened candidate is frozen for prospective validation. Score the historical evidence only and return empty candidates. The new validation observations are withheld."
+                )
             payload = bounded_review_payload(payload)
             result["attempts"] = 1
             try:
@@ -757,7 +863,52 @@ class LogicEngine:
                 action="passing" if assessment.score >= config["passing_score"] else "below",
             )
         selected_proposal = None
-        if enough and not invalid_proposal and result["action"] == "below":
+        if enough and pending and invalid_proposal:
+            raise AIError("invalid_response")
+        if enough and pending and result["action"] == "below":
+            # The runner-up has already passed selection. Do not try it on the winner's holdout.
+            if pending["collected"] < pending["target"]:
+                result["action"] = "forward_wait"
+            elif time.time() - snapshot["last_optimized"] < config["cooldown_hours"] * 3600:
+                result["action"] = "cooldown"
+            else:
+                with self.store.connect() as db:
+                    future = forward_rows(db, pending, metrics["to_at"], details=True)
+                if len(future) != pending["target"]:
+                    raise ValueError("前向交易记录已变更")
+                frozen = dict(pending["candidate"])
+                original = current["parameters"]
+                patch = Candidate(
+                    changes=[Change(parameter=k, value=v["after"]) for k, v in frozen["changes"].items()],
+                    hypothesis=frozen["hypothesis"],
+                    limitation=frozen["limitation"],
+                )
+                params = apply_changes(original, patch)
+                if params != frozen["parameters"] or not set(frozen["changes"]) <= entry_replay.eligible_keys(
+                    original
+                ):
+                    raise ValueError("备选参数已变更")
+                check = backtest.assess(
+                    self.store,
+                    self.workspace.market,
+                    params,
+                    original,
+                    selection,
+                    future,
+                    minimum=config["validation_min_trades"],
+                    coverage_pct=config["validation_coverage_pct"],
+                    improvement_pct=config["validation_min_improvement_pct"],
+                    max_drawdown_increase_pct=config["validation_max_drawdown_increase_pct"],
+                )
+                if check["kind"] != "paper_entry_filter":
+                    raise ValueError("前向数据不符合模拟配对条件")
+                frozen["final_validation"] = check
+                result["candidates"] = [frozen]
+                result["stage"] = "forward_passed" if check["passed"] else "forward_failed"
+                result["validation"] = "已用登记后新开且已平仓的首批 20 笔模拟交易做一次独立验证。"
+                if check["passed"]:
+                    selected_proposal = params
+        elif enough and not invalid_proposal and result["action"] == "below":
             unique, seen = [], set()
             paths = backtest.PublicPaths(self.workspace.market)
             original = Parameters.model_validate(current["parameters"]).model_dump()
@@ -843,6 +994,10 @@ class LogicEngine:
                 raise ValueError("复盘期间配置已变更")
             if context != ai_client.fingerprint(prefs, self.workspace.vault):
                 raise ValueError("AI 连接已变更")
+            if pending and (
+                not data.get("forward") or data["forward"]["source_review"] != pending["source_review"]
+            ):
+                raise ValueError("待验证方案已更新")
             if enough and result["action"] == "below" and config["auto_optimize"]:
                 proposal = selected_proposal
                 if invalid_proposal:
@@ -872,9 +1027,18 @@ class LogicEngine:
                         if evidence["complete_record_count"] < config["minimum_trades"]
                         else "no_proposal"
                     )
+            if (
+                not pending
+                or result["action"] == "passing"
+                or result.get("stage") in ("forward_failed", "forward_passed")
+            ):
+                data["forward"] = reserve_alternative(
+                    data, result, snapshot["policy"], snapshot["history_scope"]["generation"]
+                )
             if not changed:
                 data["reviews"] = (data["reviews"] + [result])[-500:]
             data["status"] = {
+                "forward_wait": "备选方案已锁定，等待新增模拟交易完成独立验证",
                 "insufficient": result["summary"],
                 "passing": "评分合格，保持当前逻辑，继续定期复盘",
                 "below": "评分低于合格线；自动优化未启用",
