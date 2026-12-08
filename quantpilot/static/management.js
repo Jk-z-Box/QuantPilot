@@ -75,6 +75,7 @@ function metricCells(m) {
   return `<td class="number">${fmt(m.net_pnl)}</td><td class="number">${fmt(m.profit_factor)}</td><td class="number">${fmt(m.payoff_ratio)}</td><td class="number">${m.trades}</td>`;
 }
 function reviewOutcome(r) {
+  if (r.stage === "already_checked") return "相同样本已验证";
   if (r.stage === "forward_failed") return "新增样本验证未通过";
   if (r.action === "review_failed" && r.error_kind === "timeout") return "AI 响应超时";
   if (r.action !== "validation_failed") return actions[r.action] || r.action;
@@ -83,6 +84,9 @@ function reviewOutcome(r) {
 function reviewEvidence(r) {
   const lines = [];
   if (r.forward_progress) lines.push(`备选方案独立验证 · 新模拟交易 ${r.forward_progress.collected} / ${r.forward_progress.target} 笔`);
+  if (r.rounds?.length) lines.push(r.rounds.map(x => `第 ${x.round} 轮新增 ${x.new} 项，通过筛选 ${x.passed} 项${x.invalid.length ? "，无效 " + x.invalid.length + " 项" : ""}`).join(" · "));
+  if (r.revision_error) lines.push("追加修正未完成，保留已完成的验证结果 · " + r.revision_error);
+  if (r.reserved_trades) lines.push(`${r.reserved_trades} 笔交易在备选观察期内，未用于新方案的生成与筛选`);
   if (r.table_rows) lines.push(`另发送 ${r.table_rows} 笔按时间排序的入场与盈亏简表，与明细有重叠`);
   if (r.attempts === 2) lines.push("首次超时，已用精简数据重试一次");
   if (r.ledger_omitted) lines.push(`统计中有 ${r.ledger_omitted} 笔未进入证据窗口`);
@@ -96,13 +100,35 @@ function reviewEvidence(r) {
   if (!r.filter_trials?.length) return notes;
   return notes + `<details><summary>生成集逐笔试算 · ${r.filter_trials.length} 组</summary><p class="fine">仅用于提出候选。按每笔初始名义价值归一，净变化以百分点表示。</p>${r.filter_trials.map(t => `<p class="fine">${esc(t.parameter)} → ${esc(String(t.value))} · 复算 ${t.pairs} 笔 · 过滤 ${t.filtered} 笔（盈利 ${t.filtered_wins} / 亏损 ${t.filtered_losses}）· 净变化 ${fmt(t.delta_pct_points, 4)}</p>`).join("")}</details>`;
 }
+function replayDetails(v, title) {
+  const h = v.groups.holdout, a = v.actions?.holdout?.after;
+  const events = a ? [
+    ["止盈", a.target], ["止损", a.stop], ["保本", a.breakeven], ["移动止盈", a.trailing],
+    ["加仓", a.add], ["减仓", (a.reduce || 0) + (a.recorded_reduce || 0)], ["缺少管理快照", a.legacy_without_settings]
+  ].filter(([, n]) => n).map(([key, n]) => key + " " + n).join(" · ") : "";
+  return `<p><b>${title} · ${v.passed ? "通过" : "未通过"}</b>　回放 ${h.samples}/${v.selected.holdout} 笔 · 保留入场 ${h.candidate_entries} 笔${h.changed_outcomes != null ? " · 盈亏改变 " + h.changed_outcomes + " 笔" : ""}</p>
+    <p class="fine">等名义模拟净变化 ${fmt(h.before.net_return_pct, 4)}% → ${fmt(h.after.net_return_pct, 4)}% · 回撤 ${fmt(h.before.max_drawdown_pct)}% → ${fmt(h.after.max_drawdown_pct)}%</p>
+    ${events ? `<p class="fine">候选回放 · ${esc(events)}</p>` : ""}
+    ${Object.keys(v.reasons).length ? `<p>${esc(Object.keys(v.reasons).join("、"))}</p>` : ""}
+    ${Object.keys(v.missing).length ? `<p class="fine">两组回放排除原因 · ${esc(Object.entries(v.missing).map(([k,n]) => k + " " + n + " 笔").join("、"))}</p>` : ""}`;
+}
 function candidateDetails(r) {
   if (!r.candidates?.length) return "";
   return `<details><summary>查看候选与验证 · ${r.candidates.length} 项</summary>${r.candidates.map((c, i) => {
-    const v = c.validation, h = v.groups.holdout, tr = v.groups.train;
-    const final = c.final_validation, f = final?.groups.holdout;
-    return `<div class="notice-box"><b>候选 ${i + 1} · 筛选${v.passed ? "通过" : "未通过"}${final ? ` · 最终验证${final.passed ? "通过" : "未通过"}` : ""}</b><p>${esc(c.hypothesis)}</p>${c.limitation ? `<p>${esc(c.limitation)}</p>` : ""}<p class="fine">生成集 ${tr.samples}/${v.selected.train}；筛选集 ${h.samples}/${v.selected.holdout}；候选有效入场 ${h.candidate_entries}。${h.changed_outcomes != null ? `盈亏变化 ${h.changed_outcomes} 笔。` : ""}筛选集等名义模拟净变化：${fmt(h.before.net_return_pct, 4)}% → ${fmt(h.after.net_return_pct, 4)}%；模拟回撤：${fmt(h.before.max_drawdown_pct)}% → ${fmt(h.after.max_drawdown_pct)}%。</p>${final ? `<p class="fine">最终验证 ${f.samples}/${final.selected.holdout}；候选有效入场 ${f.candidate_entries}。${f.changed_outcomes != null ? `盈亏变化 ${f.changed_outcomes} 笔。` : ""}模拟净变化 ${fmt(f.before.net_return_pct, 4)}% → ${fmt(f.after.net_return_pct, 4)}%；模拟回撤 ${fmt(f.before.max_drawdown_pct)}% → ${fmt(f.after.max_drawdown_pct)}%。</p>${Object.keys(final.reasons).length ? `<p>最终验证未通过：${esc(Object.keys(final.reasons).join('；'))}</p>` : ""}` : ""}<p class="fine">${esc(v.assumptions)}</p>${Object.keys(v.reasons).length ? `<p>筛选未通过：${esc(Object.keys(v.reasons).join('；'))}</p>` : ""}${Object.keys(v.missing).length ? `<p class="fine">无法回放：${esc(Object.entries(v.missing).map(([k,n]) => `${k} ${n} 笔`).join('；'))}</p>` : ""}<details><summary>查看候选参数变化</summary><pre class="logic-diff">${esc(JSON.stringify(c.changes, null, 2))}</pre></details></div>`;
+    const v = c.validation, final = c.final_validation;
+    const status = c.selected && r.action === "optimized" ? "已生效" : c.already_checked ? "同一时期已验证" : c.forward_since ? "新增数据验证" : c.round ? "第 " + c.round + " 轮" : "历史方案";
+    return `<div class="notice-box"><b>候选 ${i + 1} · ${status}</b><p>${esc(c.hypothesis)}</p>
+      ${c.limitation ? `<p class="fine">${esc(c.limitation)}</p>` : ""}
+      ${replayDetails(v, "历史筛选")}${final ? replayDetails(final, c.forward_since ? "新增样本" : "最终验证") : ""}
+      <p class="fine">${esc(v.assumptions)}</p><details><summary>查看候选参数变化</summary><pre class="logic-diff">${esc(JSON.stringify(c.changes, null, 2))}</pre></details></div>`;
   }).join("")}</details>`;
+}
+function forwardPanel(queue, labels) {
+  return queue.map(q => {
+    const changes = Object.entries(q.candidate.changes).map(([key, v]) =>
+      `${labels[key]?.title || key} ${v.before} → ${v.after}`).join("、");
+    return `<div><b>${esc(changes)} · ${q.collected} / ${q.target} 笔</b><p class="fine">${time(q.since)} 登记 · ${q.collected >= q.target ? "已收满，下一轮复盘验证" : "收集新开并平仓的模拟单"} · 尚未生效</p></div>`;
+  }).join("") + '<p class="fine">备选观察与新方案筛选同时进行。策略更新后旧备选自动取消。</p>';
 }
 function fillForm(form, values) {
   Object.entries(values).forEach(([key, value]) => {
@@ -127,6 +153,8 @@ function reviewValues() {
         "cooldown_hours",
         "minimum_trades",
         "lookback_days",
+        "review_rounds",
+        "forward_trades",
         "validation_min_trades",
         "validation_coverage_pct",
         "validation_min_improvement_pct",
@@ -216,13 +244,9 @@ async function loadManagement(force = false) {
           )
           .join("")}</div></details>`;
       if (!reviewDirty) fillForm($("logicReviewForm"), fresh.settings);
-      const forward = fresh.forward;
-      $("logicForward").hidden = !forward;
-      if (forward) {
-        const changes = Object.entries(forward.candidate.changes).map(([key, v]) =>
-          `${labels[key]?.title || key} ${v.before} → ${v.after}`).join("、");
-        $("logicForward").innerHTML = `<b>备选方案待验证 · ${forward.collected} / ${forward.target} 笔</b><p>${esc(changes)}（尚未生效）</p><p class="fine">此方案已通过筛选。仅使用 ${time(forward.since)} 后新开并完整平仓的模拟单，满 ${forward.target} 笔后在下次复盘验证。验证前继续使用当前策略。评分合格、策略变化或关闭自动优化会取消备选。</p>`;
-      }
+      const queue = fresh.forward_queue || (fresh.forward ? [fresh.forward] : []);
+      $("logicForward").hidden = !queue.length;
+      $("logicForward").innerHTML = queue.length ? forwardPanel(queue, labels) : "";
       const observation = fresh.observation;
       $("logicObservation").hidden = !observation;
       $("logicObservation").innerHTML = observation ? `<b>当前 AI 版本实际观察</b><p>已完成 ${observation.current.trades} / ${observation.target_trades} 笔；${observation.complete ? "已达到复盘样本数" : "继续积累样本"}。</p><p class="fine">优化前：${observation.baseline.trades} 笔，净盈亏 ${fmt(observation.baseline.net_pnl)}；当前版本：${observation.current.trades} 笔，净盈亏 ${fmt(observation.current.net_pnl)}。不同时段与样本不可直接视为因果比较。</p>` : "";
@@ -318,7 +342,9 @@ $("logicForm").onsubmit = (e) => {
 $("logicReviewForm").onsubmit = (e) => {
   e.preventDefault();
   action(async () => {
-    await api("/api/v2/logic/settings", reviewValues(), "PUT");
+    const settings = reviewValues();
+    if (settings.forward_trades < settings.validation_min_trades) throw new Error("新增交易数不能低于验证集最少可回放交易数");
+    await api("/api/v2/logic/settings", settings, "PUT");
     reviewDirty = false;
     await loadManagement(true);
     toast("复盘设置已保存");

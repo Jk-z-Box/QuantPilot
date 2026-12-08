@@ -1,5 +1,10 @@
 # Validation / 驗證紀錄
 
+## 0.17.0
+
+- Python 3.12 passed 636 tests with 85% line coverage. Ruff, JavaScript and shell syntax checks passed. A Node smoke test exercised settings submission values, concurrent progress and action counts.
+- Synthetic paper trades and stubbed model replies reproduce a failed first choice with an outstanding alternative. A later revision independently passes screening and final validation, archives the previous strategy, activates the new version and cancels stale reservations. Tests also cover an empty first round, a failed revision, restarts, resampling, protective stops, trailing exits, additions and reductions. These checks establish software behavior only.
+
 ## 0.16.3
 
 - All 618 tests passed. The upgrade regression covers retired account limits and missing sentiment defaults in an older stored strategy, one-time registration, restart and cancellation. The canonical comparison was also checked against a read-only production snapshot.

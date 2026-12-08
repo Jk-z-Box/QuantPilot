@@ -5,6 +5,7 @@ Start with [English](../README.md) or [繁體中文](../README.zh-TW.md).
 | Guide | 內容 |
 |---|---|
 | [Deployment](DEPLOYMENT.md) | Linux, upgrades, CLI, Cloudflare Origin Rules / 安裝、域名與更新 |
+| [0.17.0](V0170.md) | Review rounds, concurrent alternatives and managed exits / 多輪復盤、備選驗證與持倉回放 |
 | [0.16.2–0.16.3](V0162.md) | Prospective checks for screened alternatives / 備選方案新增樣本驗證 |
 | [0.16.1](V0161.md) | Review patches and paired replay / 參數差異與配對復算 |
 | [0.16.0](V0160.md) | Strategy review and validation / 策略復盤與驗證 |

@@ -8,17 +8,17 @@ from collections import Counter
 
 from . import entry_replay
 from .contracts import settlement
+from .path_replay import ADD_FIELDS, FRAME_MS, REDUCE_FIELDS, simulate
 from .rules import FLAGS, NUMERIC
 from .signals import evaluate
-
-FRAME_MS = 300_000
-FEE = 0.0007  # per side, includes estimated fee and slippage
-
 
 REPLAYABLE = (
     {k for k, value in NUMERIC.items() if value[3] in ("指标", "权重与周期")}
     | {k for k, value in FLAGS.items() if value[0] in ("指标", "权重与周期")}
+    | ADD_FIELDS
+    | REDUCE_FIELDS
     | {
+        "breakeven_enabled",
         "entry_enabled",
         "atr_stop",
         "atr_stop_enabled",
@@ -46,44 +46,6 @@ def split_history(trades):
     selection = [t for t in rows if t["opened"] > first and t["closed"] <= second]
     final = [t for t in rows if t["opened"] > second]
     return train, selection, final, len(trades) - len(train) - len(selection) - len(final)
-
-
-def simulate(plan, direction, rows):
-    """Static stop and targets; adverse ordering whenever a candle hits both."""
-    entry, stop = float(plan["entry"]), float(plan["stop"])
-    sign = 1 if direction == "long" else -1
-    if not all(math.isfinite(v) and v > 0 for v in (entry, stop)) or (entry - stop) * sign <= 0:
-        raise ValueError("invalid stop")
-    targets = sorted(
-        [(float(t["price"]), float(t["ratio"])) for t in plan["targets"] if t.get("enabled", True)],
-        key=lambda t: sign * t[0],
-    )
-    if any((price - entry) * sign <= 0 or ratio <= 0 for price, ratio in targets):
-        raise ValueError("invalid target")
-    if sum(ratio for _, ratio in targets) > 1.0000001:
-        raise ValueError("invalid target ratios")
-    remaining, gross, exit_fees, hits = 1.0, 0.0, 0.0, set()
-    for candle in rows:
-        _, _, high, low, close, *_ = candle
-        if low <= stop if sign == 1 else high >= stop:
-            gross += remaining * sign * (stop / entry - 1)
-            exit_fees += remaining * FEE * stop / entry
-            remaining = 0
-            break
-        for i, (price, ratio) in enumerate(targets):
-            if i not in hits and (high >= price if sign == 1 else low <= price):
-                qty = min(remaining, ratio)
-                gross += qty * sign * (price / entry - 1)
-                exit_fees += qty * FEE * price / entry
-                remaining -= qty
-                hits.add(i)
-        if remaining <= 1e-9:
-            break
-    if remaining:
-        close = float(rows[-1][4])
-        gross += remaining * sign * (close / entry - 1)
-        exit_fees += remaining * FEE * close / entry
-    return gross - FEE - exit_fees
 
 
 class PublicPaths:
@@ -145,7 +107,7 @@ def assess(
 ):
     """Replay known filled entries only. Missing/rejected opportunities cannot be inferred."""
     reasons, missing = Counter(), Counter()
-    # Dynamic position interventions cannot be faithfully replayed from OHLC.
+    action_counts = {k: {"before": Counter(), "after": Counter()} for k in ("train", "holdout")}
     changes = [k for k in parameters if parameters[k] != current.get(k) and k != "overrides"]
     override_changes = {
         k
@@ -192,6 +154,14 @@ def assess(
                     raise ValueError("缺少完整或单版本入场证据")
                 if settlement(sig["symbol"]) != "USDT":
                     raise ValueError("币本位历史收益模拟尚未验证")
+                if set(changes) & (ADD_FIELDS | REDUCE_FIELDS):
+                    cfg = t.get("management")
+                    if not cfg or cfg.get("position_review_enabled"):
+                        raise ValueError("缺少入场时的仓位管理快照或当时由持仓 AI 管理")
+                    if set(changes) & ADD_FIELDS and (
+                        cfg.get("loss_add_enabled") or cfg.get("custom_ratios")
+                    ):
+                        raise ValueError("加仓由账户专属规则管理")
                 now = quote.get("received_at") or quote["timestamp"]
                 item = {"id": sig.get("id", "replay"), "symbol": sig["symbol"], "exchange": sig["exchange"]}
                 if sig.get("group") or any(
@@ -240,8 +210,29 @@ def assess(
                     for row in (candles[0], candles[-1])
                 ):
                     raise ValueError("首尾不完整K线可能触发止损或止盈")
-                baseline = simulate(old["plan"], old["direction"], candles[1:-1])
-                candidate = simulate(new["plan"], new["direction"], candles[1:-1]) if new["valid"] else 0.0
+                before, after = Counter(), Counter()
+                baseline = simulate(
+                    old["plan"],
+                    old["direction"],
+                    candles[1:-1],
+                    trade=t,
+                    parameters=sig["parameters"],
+                    actions=before,
+                )
+                candidate = (
+                    simulate(
+                        new["plan"],
+                        new["direction"],
+                        candles[1:-1],
+                        trade=t,
+                        parameters=parameters,
+                        actions=after,
+                    )
+                    if new["valid"]
+                    else 0.0
+                )
+                action_counts[group]["before"].update(before)
+                action_counts[group]["after"].update(after)
                 outcomes[group].append(
                     {"before": baseline, "after": candidate, "accepted": bool(new["valid"])}
                 )
@@ -289,9 +280,10 @@ def assess(
         "eligible": {"train": len(train), "holdout": len(holdout)},
         "selected": {k: len(v) for k, v in sampled.items()},
         "requests": paths.requests,
-        "kind": "paper_entry_filter" if matched else "5m_static_equal_notional",
+        "kind": "paper_entry_filter" if matched else "5m_managed_equal_notional",
+        "actions": {} if matched else action_counts,
         "not_actual_pnl": True,
         "assumptions": "逐笔重算已成交模拟单的入场条件。保留时沿用原有退出及扣费净盈亏，按首次开仓名义价值归一；过滤时计零。未模拟新增机会、仓位联动、后续信号变化或资金复用。"
         if matched
-        else "仅历史已成交入场；入场后第一个完整5分钟K线至平仓前最后完整K线，固定等名义金额、固定止损和分批止盈；同K线止损优先；每侧0.07%估算成本；未模拟首尾不完整K线、资金费、动态干预、错过的信号及真实成交。",
+        else "仅历史已成交入场；入场后第一个完整5分钟K线至平仓前最后完整K线，等初始名义金额，止损优先，分批止盈、保本、价格减仓及历史加减仓按成交快照估算。移动止盈按收盘更新，ATR 使用入场值。缺少历史配置时不推测移动止盈。每侧估计成本 0.07%，不模拟资金费、强平、未成交机会或 AI 干预。",
     }

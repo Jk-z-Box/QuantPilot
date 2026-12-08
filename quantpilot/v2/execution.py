@@ -95,7 +95,7 @@ class ExchangeBroker:
                 "cross_margin",
             )
             ready = (
-                cert["version"] == "0.16.3"
+                cert["version"] == "0.17.0"
                 and cert["exchange"] == account["exchange"]
                 and cert.get("settle") == account.get("settle", "USDT")
                 and (

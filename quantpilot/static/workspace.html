@@ -965,6 +965,13 @@
                     />低于合格线时允许自动优化</label
                   >
                   <div class="form-grid">
+                    <label>AI 复盘轮数上限<select name="review_rounds">
+                      <option value="1">1 轮 · 不追加修正</option>
+                      <option value="2">最多 2 轮</option>
+                      <option value="3">最多 3 轮</option>
+                    </select><small>首轮计入上限。候选不足或筛选失败时可补充修正，额外请求会消耗 AI 额度。</small></label>
+                    <label>备选验证新增交易数<input type="number" name="forward_trades" min="5" max="200" step="1" required />
+                      <small>5–200 笔，不能低于最低回放数。更改后，已有样本的备选从零重新计数。</small></label>
                     <label>验证集最少可回放交易数<input type="number" name="validation_min_trades" min="5" max="10" step="1" required /></label>
                     <label>验证集最低覆盖率 / %<input type="number" name="validation_coverage_pct" min="50" max="100" step="1" required /></label>
                     <label>最低收益改善 / 百分点<input type="number" name="validation_min_improvement_pct" min="0" max="100" step="0.01" required /></label>
@@ -1013,7 +1020,7 @@
                     /></label>
                   </div>
                   <p class="fine">
-                    AI 只能看到生成集。系统先筛选候选，再用独立数据验证胜者。自动优化开启且评分低于合格线时，通过两轮验证的方案会先备份再生效。部分入场条件按原模拟单扣费盈亏逐笔复算，其他支持的参数按 5 分钟 K 线模拟静态止盈止损。两者都无法还原未成交机会或资金联动。
+                    AI 接收生成集和筛选反馈，不接收最终验证数据。备选收集新样本时，其他方案照常复盘。自动优化开启且评分低于合格线时，通过两轮验证的方案会先备份再生效。部分入场条件按原模拟单扣费盈亏逐笔复算，其他参数按 5 分钟 K 线和历史仓位记录模拟分批止盈、保本、移动止盈及加减仓。旧记录缺少管理配置时不推测当时的移动止盈。两者都无法还原未成交机会或资金联动。
                   </p>
                   <button class="primary">保存复盘设置</button>
                 </form>

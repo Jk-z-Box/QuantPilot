@@ -482,7 +482,7 @@ def test_schema_has_all_ai_adjustable_parameters():
     assert set(schema["required"]) == {"parameter", "value"}
     fields = schema["properties"]["parameter"]["enum"]
     assert "volume_confirm_enabled" in fields and "weight_macd" in fields
-    assert "overrides" not in fields and "add_default_ratio" not in fields
+    assert "overrides" not in fields and "add_default_ratio" in fields and "add_enabled" not in fields
 
 
 def test_disabled_indicator_lookback_does_not_block_history():

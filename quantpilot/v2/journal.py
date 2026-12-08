@@ -34,7 +34,14 @@ def event(db, aid, key, action, detail, trade_id=None):
 
 def entry(db, aid, key, trade_id, account, op, quote, sizing, before, after, adding=False, bars=None):
     if not adding:
+        pair = next((row for row in account.get("sizing", []) if row.get("instrument_id") == key), {})
         detail = {
+            "management": {
+                "trailing_take_profit": pair.get("trailing_take_profit", {}),
+                "position_review_enabled": bool(account.get("position_review_enabled")),
+                "custom_ratios": bool(pair.get("add_ratios")),
+                "loss_add_enabled": bool(pair.get("loss_add", {}).get("enabled")),
+            },
             "schema": 1,
             "settlement_currency": account.get("settle", "USDT"),
             "reporting_note": "Native trade PnL and collateral valuation are separate. Reporting PnL translates each cashflow at its execution mark; USDT at par with USD. Collateral price appreciation is excluded.",
@@ -106,7 +113,13 @@ def entry(db, aid, key, trade_id, account, op, quote, sizing, before, after, add
         aid,
         key,
         "add" if adding else "open",
-        {"quote": quote, "sizing": sizing, "version": op.get("logic_version"), "signal_id": op.get("id")},
+        {
+            "quote": quote,
+            "sizing": sizing,
+            "version": op.get("logic_version"),
+            "signal_id": op.get("id"),
+            "score": op.get("score"),
+        },
         trade_id,
     )
 

@@ -524,7 +524,8 @@ class PaperBroker:
             self.record(db, identity, aid, "add" if adding else "open", detail)
             return {"status": "filled", **detail}
 
-    def close(self, aid, key, quote, ratio=1, reason="manual", target=None):
+    def close(self, aid, key, quote, ratio=1, reason="manual", target=None, *, strategy_reduction=False):
+        requested_ratio = ratio
         if self.action_review:
             verdict = self.action_review.inspect(aid, key, reason, quote, ratio=ratio)
             if verdict["state"] not in ("approved", "fallback"):
@@ -631,6 +632,7 @@ class PaperBroker:
                 "pnl": str(pnl - fee),
                 "settle": book.get("settle", "USDT"),
                 "reason": reason,
+                "strategy_reduction": strategy_reduction and requested_ratio == ratio,
                 "margin_mode": mode(p),
                 "isolated_loss_cap_adjustment": str(adjustment),
                 "fee": str(fee),
@@ -722,6 +724,8 @@ class PaperBroker:
                     q,
                     opportunity.get("ai", {}).get("reduce_ratio", parameters["risk_reduce_ratio"]),
                     "risk_reduce",
+                    strategy_reduction=not opportunity.get("position_reviewed")
+                    and not opportunity.get("ai", {}).get("reduce_ratio"),
                 )
             ai = opportunity.get("ai", {})
             if ai.get("intervention_enabled"):
